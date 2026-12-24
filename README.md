@@ -12,9 +12,11 @@ integration tests for the complete desktop.
 
 ## Status
 
-**Design stage; there is nothing to install yet.** No component has shipped
-code, and this repository has no release manifest, packages, or installer. The
-desktop behavior described in the design is a target, not a released feature.
+**Design stage; there is no supported release yet.** This repository carries
+the release-side physical microphone gate publisher and its packaging, but
+there is no release manifest, supported installer, or shipped desktop release.
+The desktop behavior described in the design is a target, not a released
+feature.
 
 The authoritative design is maintained in the project design repository
 (`tsic/lume-design`, private; ask a maintainer for access). Start each component
@@ -64,3 +66,12 @@ shared library.
 Each repository tracks its own issues; there is no contribution guide, release
 process, or support and security policy published yet. No license has been
 declared for these repositories.
+
+## Release-side audio components
+
+- `mic-gate/`: the publisher for the physical microphone gate on the managed
+  audio profile, with contract tests and a read-only subscription observer.
+- `docs/ops/audio-mic-gate.md`: protected configuration, install and upgrade
+  procedure, fail-closed behavior and evidence readback.
+- `docs/ref/audio-mic-gate.md`: the v1 read-only delivery contract consumed by
+  `luwe-audiod`.
