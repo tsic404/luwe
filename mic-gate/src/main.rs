@@ -2,6 +2,7 @@ use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
 
+use luwe_audio_mic_gate::catalog::CatalogSnapshot;
 use luwe_audio_mic_gate::clock::BoottimeClock;
 use luwe_audio_mic_gate::config::{ProtectedFileConfig, DEFAULT_CONFIG_PATH};
 use luwe_audio_mic_gate::gate::SystemGateReader;
@@ -9,7 +10,7 @@ use luwe_audio_mic_gate::ids::Reference;
 use luwe_audio_mic_gate::instance::SystemdManager;
 use luwe_audio_mic_gate::protocol::StatePacket;
 use luwe_audio_mic_gate::server::{
-    ConnectionClose, PublisherObserver, RuntimeIdentity, Server, ServerDeps,
+    CatalogLoss, ConnectionClose, PublisherObserver, RuntimeIdentity, Server, ServerDeps,
 };
 use luwe_audio_mic_gate::socket::PeerCredentials;
 
@@ -40,6 +41,24 @@ impl PublisherObserver for JournalObserver {
             peer.pid,
             peer.uid,
             endpoint
+        );
+    }
+
+    fn catalog_published(&self, snapshot: &CatalogSnapshot) {
+        eprintln!(
+            "luwe-audio-mic-gate: catalog revision={} group_generation={} graph_revision={} cards={} endpoints={}",
+            snapshot.revision,
+            snapshot.group_generation,
+            snapshot.graph_revision,
+            snapshot.cards.len(),
+            snapshot.endpoints.len()
+        );
+    }
+
+    fn catalog_lost(&self, reason: CatalogLoss) {
+        eprintln!(
+            "luwe-audio-mic-gate: catalog_lost reason={}",
+            reason.as_str()
         );
     }
 }

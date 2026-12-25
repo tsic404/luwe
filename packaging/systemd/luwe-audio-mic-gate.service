@@ -1,7 +1,7 @@
 [Unit]
 Description=LUWE physical microphone gate state publisher
 Documentation=https://github.com/tsic404/luwe/blob/main/docs/ops/audio-mic-gate.md
-After=local-fs.target
+After=local-fs.target luwe-audio-grant-authority.service
 Before=luwe-audiod.service
 
 [Service]

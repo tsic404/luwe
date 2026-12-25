@@ -8,9 +8,11 @@ never takes part in audio graph start/stop. Stopping or failing the publisher
 only removes physical gate evidence, which makes `luwe-audiod` fail closed.
 
 The wire and configuration contract is in
-[`docs/ref/audio-mic-gate.md`](../ref/audio-mic-gate.md). The installation
-templates are `packaging/examples/audio-mic-gate.json` and
-`packaging/examples/audio-mic-gate-grants.json`.
+[`docs/ref/audio-grant-catalog.md`](../ref/audio-grant-catalog.md) (v2 grant
+catalog and exchange) and [`docs/ref/audio-mic-gate.md`](../ref/audio-mic-gate.md)
+(the unchanged v1 gate `watch`/`state` wire format). The installation templates
+are `packaging/examples/audio-mic-gate.json` and
+`packaging/examples/audio-grant-catalog.json`.
 
 ## Installed files and identities
 
@@ -21,7 +23,8 @@ templates are `packaging/examples/audio-mic-gate.json` and
 | `/usr/lib/systemd/system/luwe-audio-mic-gate.service` | System unit running as the dedicated non-login `luwe-mic-gate` user, with `SupplementaryGroups=luwe-audiod`, `Restart=on-failure` and `ProtectSystem=strict`. |
 | `/usr/lib/sysusers.d/luwe-audio-mic-gate.conf` | Declares the `luwe-mic-gate` system user. |
 | `/etc/luwe/audio-mic-gate.json` | Required protected deployment configuration; `root:root` mode `0644`, or equivalent without group/world write bits. |
-| `/etc/luwe/audio-mic-gate/grants.json` | Required protected current device grant record (default `grants_path`); `root:root` mode `0644` in a `root`-owned directory that is not group/world-writable. The managed device authority updates it atomically; the publisher only reads it. |
+| `/var/lib/luwe-audio-grant/catalog.json` | Default protected v2 catalog copy at `grants_path`; owned by `luwe-audio-grant`, mode `0644` in an authority-owned directory that is not group/world-writable. The `luwe-audio-grant-authority` service is the only writer; the publisher reads it only as a consistency copy, never as proof. |
+| `/run/luwe/audio-grant/catalog.sock` | Protected exchange socket the publisher subscribes to read-only for live v2 catalog snapshots. |
 | `/run/luwe/audio-mic-gate` | Protected socket directory owned by `luwe-mic-gate:luwe-audiod` with mode `0710`: the consumer group may traverse, but not list or write, and unrelated identities cannot traverse. |
 | `/run/luwe/audio-mic-gate/control.sock` | Default system-private `SOCK_SEQPACKET` endpoint created by the unit's `RuntimeDirectory`, owner `luwe-mic-gate`, group `luwe-audiod`, mode `0660`. |
 
@@ -49,8 +52,8 @@ sudo systemctl daemon-reload
 `make check` runs `cargo fmt --check` and
 `cargo clippy --all-targets --locked -- -D warnings`; `make test` runs
 `cargo test --locked`; `make install` installs the binaries from
-`target/release/`, the unit, the sysusers declaration and both protected-record
-examples under `/usr/share/luwe/audio-mic-gate/`. CI runs the same checks,
+`target/release/`, the units, the sysusers declarations and the protected-record
+examples under `/usr/share/luwe/`. CI runs the same checks,
 syntax-checks every fixture script individually and runs the consumer-group
 identity connectivity test (`cargo test --locked --test identity_connectivity`).
 
@@ -81,17 +84,17 @@ Follow this order on a target deployment:
    actual account UIDs. Keep the file owned by `root` with no group/world
    write bit and no writable parent directory. The file is required: there is
    no built-in address, unit name, mapping or freshness default.
-4. Write `/etc/luwe/audio-mic-gate/grants.json` from
-   `packaging/examples/audio-mic-gate-grants.json`, replacing the placeholder
-   grant, source, card and endpoint references with the current managed device
-   grant. The managed device/audio authority owns subsequent atomic updates for
-   grant revocation, unplug/replug, profile switches and graph rebuilds; the
-   publisher only reads this file. An empty `grants` array or `gates:
-   [{"kind":"none"}]` keeps an unwired deployment fail-closed.
+4. Install the `luwe-audio-grant-authority` service and its protected
+   `device_grants_path` record (see
+   [`docs/ops/audio-grant-authority.md`](audio-grant-authority.md)). The
+   authority owns the v2 catalog copy at `grants_path`; the publisher never
+   writes it. A missing or invalid authority or `gates: [{"kind":"none"}]` keeps
+   an unwired deployment fail-closed.
 5. Install the package files and start the publisher through the system
    manager:
 
    ```sh
+   sudo systemctl enable --now luwe-audio-grant-authority.service
    sudo systemctl enable --now luwe-audio-mic-gate.service
    ```
 
@@ -100,21 +103,25 @@ Follow this order on a target deployment:
    `luwe-mic-gate`, group `luwe-audiod` and mode `0710`, then binds
    `control.sock` (`0660`, group `luwe-audiod`) inside it. The publisher
    verifies that its own unit is active with itself as `MainPID`; if that proof
-   is missing it exits non-zero without serving.
+   is missing it exits non-zero without serving. The publisher also connects to
+   `/run/luwe/audio-grant/catalog.sock`, verifies the grant authority's current
+   unit instance and subscribes read-only for live v2 catalog snapshots; it
+   fails closed until a current snapshot matches the protected `grants_path`
+   copy.
 6. Verify the deployment and publisher instance readback:
 
    ```sh
    bash fixtures/audio-mic-gate/observe-publisher.sh
    ```
 
-   Confirm the config digest, grant-record digest and current grant mapping,
-   active authority unit, `InvocationID`, `MainPID` matching the publisher
-   process, directory/socket owner, group and `0710`/`0660` modes, and the
-   consumer instance. Then start or restart `luwe-audiod` through its normal
-   supervised entry. `luwe-audiod` reads the same protected records and
-   subscribes for each hardware microphone capture endpoint; it only consumes
-   published state and never reads devices or firmware, never writes the
-   physical gate, and exposes no user write entry.
+   Confirm the config digest, catalog copy owner/mode/digest and revision
+   fields, authority/publisher/consumer unit instances, and directory/socket
+   owner, group and `0710`/`0660` modes. Then start or restart `luwe-audiod`
+   through its normal supervised entry. `luwe-audiod` submits a current graph
+   candidate on the catalog exchange and subscribes for each hardware
+   microphone capture endpoint; it only consumes published state and never
+   reads devices or firmware, never writes the physical gate, and exposes no
+   user write entry.
 
 ## Upgrade and configuration changes
 
@@ -125,19 +132,21 @@ generation change.
 | Change | Procedure | Observable result |
 | --- | --- | --- |
 | Publisher binary or package upgrade | Install the new files and restart `luwe-audio-mic-gate.service` through the system manager. | A new systemd `InvocationID` becomes `publisher_generation`; every old subscription is closed by process exit; `luwe-audiod` re-subscribes and receives fresh packets starting at `sequence=1`. No audio group stop is required. |
-| Grant revocation, source/card/endpoint generation change, unplug/replug, profile switch or graph rebuild | Atomically replace `/etc/luwe/audio-mic-gate/grants.json` (temporary file with `root:root` `0644`, then rename). The static deployment configuration may remain unchanged. | The publisher detects the grant-record change (inotify plus a re-read on every poll cycle), closes every active and pending connection immediately, and refuses old watches even when the physical gate readback remains open and the static config is unchanged. New-generation watches need a current grant entry and a fresh readback. A missing or invalid grant record keeps every connection closed. |
-| Static source gate wiring, `grants_path`, `max_age_ns` or `refresh_ns` change | Write a temporary file in `/etc/luwe`, set `root` ownership and `0644`, then atomically rename it over `/etc/luwe/audio-mic-gate.json`. | The publisher detects the change (inotify, plus a 100 ms re-read fallback), validates it, closes every active and pending connection, and only accepts watches matching the new wiring. Invalid replacement config closes all connections and rejects new watches until a valid file is installed. |
-| Socket path, socket group or authority unit change | Update the protected config and restart `luwe-audio-mic-gate.service`; update `luwe-audiod` to read the same new config. | The running publisher exits non-zero instead of hot-swapping the socket; the system manager restarts it with the new endpoint. Old connections are gone. |
+| Grant revocation, re-grant, source/card/endpoint generation change, unplug/replug, profile switch or graph rebuild | Atomically replace `/etc/luwe/audio-device-grants.json` (managed device policy record). | The grant authority withdraws the current catalog, removes the protected catalog copy and closes the exchange connections. The publisher drops the catalog and closes affected gate subscriptions immediately; old watches never refresh. `luwe-audiod` must submit a new candidate against the current record and subscribe again. |
+| Static source gate wiring, `catalog`, `grants_path`, `max_age_ns` or `refresh_ns` change | Write a temporary file in `/etc/luwe`, set `root` ownership and `0644`, then atomically rename it over `/etc/luwe/audio-mic-gate.json`. | The publisher detects the change (inotify, plus a 100 ms re-read fallback), validates it, closes every active and pending connection, and only accepts watches matching the new wiring or reconnects to the new authority endpoint. Invalid replacement config closes all connections and rejects new watches until a valid file is installed. |
+| Socket path, socket group or publisher unit change | Update the protected config and restart `luwe-audio-mic-gate.service`; update `luwe-audiod` to read the same new config. | The running publisher exits non-zero instead of hot-swapping the socket; the system manager restarts it with the new endpoint. Old connections are gone. |
+| Grant authority restart, upgrade or unit instance change | Restart `luwe-audio-grant-authority.service` through the system manager. | The new authority instance starts with no catalog. The publisher rejects the old authority instance, drops the catalog and closes affected gate subscriptions; `luwe-audiod` resubmits a current candidate. No old snapshot is reused. |
 | `luwe-audiod` restart or upgrade | Restart through the audio failure group supervisor. | The consumer `InvocationID`/`MainPID` changes; the publisher closes old connections and accepts the new consumer instance. |
-| Unplug/replug, profile switch or graph rebuild | Update the protected grant record with the new card/endpoint generations and source before expecting evidence for them. Until then, watches carrying current references do not match the old grant and are closed. | Old-generation subscriptions are closed; evidence is only published after a new subscription and fresh readback for the current generation. |
+| Unplug/replug, profile switch or graph rebuild | Update the protected managed device grant record, then have audiod submit the current graph candidate. | The authority issues new Ref generations for affected objects; `luwe-audiod` re-subscribes and the publisher only answers watches matching the current catalog with a fresh readback. Unaffected subscriptions on unchanged records continue. |
 | Roll back or remove the publisher | Stop and disable `luwe-audio-mic-gate.service` (or uninstall it). | Physical gate evidence is unavailable; applicable microphone capture endpoints return `authority_unavailable` and no microphone is advertised. This is the safe failed/unwired state. |
-| Deployments with no readable physical gate | Complete the initial install with `gates: [{"kind":"none"}]` (matched watch with a current grant publishes `state=unknown`) or empty `sources`/`grants` (watch is closed). | `luwe-audiod` returns `authority_unavailable` for applicable endpoints and reports the hardware gate as `null` in `set_privacy_block` receipts. No `open` is ever published. |
+| Deployments with no readable physical gate | Complete the initial install with `gates: [{"kind":"none"}]` (matched watch with a current catalog endpoint publishes `state=unknown`) or empty `sources`/catalog (watch is closed). | `luwe-audiod` returns `authority_unavailable` for applicable endpoints and reports the hardware gate as `null` in `set_privacy_block` receipts. No `open` is ever published. |
 
 If the publisher exits while serving, systemd restarts it (`Restart=on-failure`)
-with a new `InvocationID`; consumers must re-subscribe. If the system manager
-cannot report the authority or consumer instance, or if the clock is
-unavailable, the publisher closes every connection rather than continuing on
-stale proof.
+with a new `InvocationID`; consumers must re-subscribe. If the grant authority
+or its catalog copy becomes unavailable, or if the system manager cannot report
+the authority, grant authority or consumer instance, the publisher closes every
+gate connection rather than continuing on stale proof. A v1 `grants.json` file
+is never accepted.
 
 ## No readable physical microphone gate: observed deployment fact
 
@@ -188,8 +197,8 @@ no `SW_MUTE_DEVICE`/privacy switch input device, and no readable hardware gate
 attribute under `/sys/devices` or `/sys/bus`. The `input6`/`input7` devices are
 jack-presence events and are not gate proof; ALSA/PipeWire mute is explicitly
 not proof either. Therefore a deployment on this hardware must use
-fail-closed wiring with `gates: [{"kind":"none"}]` or empty `sources`/`grants`:
-a matched watch with a current grant publishes `state=unknown`, and
+fail-closed wiring with `gates: [{"kind":"none"}]` or empty `sources`/catalog:
+a matched watch with a current catalog endpoint publishes `state=unknown`, and
 `luwe-audiod` returns `authority_unavailable` for applicable microphone capture
 endpoints. This is a compliant result, not a blocker; do not fabricate open
 evidence.
@@ -203,12 +212,16 @@ for that model and genuinely distinguishes open from blocked.
 ## Diagnostics
 
 - `systemctl status luwe-audio-mic-gate.service` and the journal show startup
-  rejection, invalid config reloads, authority instance changes and closed
-  subscriptions. The publisher never logs a gate value claim it could not read.
+  rejection, invalid config reloads, catalog revisions/losses, authority
+  instance changes and closed subscriptions. The publisher never logs a gate
+  value claim it could not read.
 - `bash fixtures/audio-mic-gate/observe-publisher.sh` prints the protected
-  config digest, `grants_path`, grant-record digest and current grant mapping,
-  authority instance, directory/socket ownership and `0710`/`0660` modes, and
-  consumer instance.
+  config digest, `grants_path`, v2 catalog copy digest and revision fields,
+  authority/publisher/consumer unit instances, directory/socket ownership and
+  `0710`/`0660` modes.
+- `bash fixtures/audio-mic-gate/observe-grant-authority.sh` prints the
+  authority's protected config, device grants digest, live catalog copy digest
+  and unit instances.
 - The publisher journal records each published packet with its peer
   `pid`/`uid` and exact v1 packet JSON (`sequence`, `observed_at_ns`,
   `publisher_generation`, target and state), plus every close reason. This is

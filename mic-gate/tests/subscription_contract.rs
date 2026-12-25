@@ -1,14 +1,13 @@
 mod common;
 
-use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use common::*;
 use luwe_audio_mic_gate::clock::MonotonicClock;
 use luwe_audio_mic_gate::config::{DeploymentConfig, GateSpec, SourceGates};
 use luwe_audio_mic_gate::gate::{GateObservation, PhysicalGate};
-use luwe_audio_mic_gate::grants::{GrantRecord, GRANT_RECORD_VERSION};
-use luwe_audio_mic_gate::protocol::GateState;
+use luwe_audio_mic_gate::ids::Reference;
+use luwe_audio_mic_gate::protocol::{GateState, ParsedWatch};
 use luwe_audio_mic_gate::subscription::{
     observe_gates, resolve_endpoint_gates, CloseReason, Subscription, SubscriptionLimits,
     SubscriptionStep,
@@ -68,13 +67,41 @@ impl PhysicalGate for CountingGate {
 }
 
 fn config_with(sources: Vec<SourceGates>) -> DeploymentConfig {
-    let mut config = standard_config(
-        Path::new("/run/luwe/audio-mic-gate/control.sock"),
-        Path::new("/etc/luwe/audio-mic-gate/grants.json"),
+    let mut config = standard_config_for_tests(sources);
+    config.publisher.uid = 1001;
+    config.consumer.uid = 1002;
+    config
+}
+
+fn standard_config_for_tests(sources: Vec<SourceGates>) -> DeploymentConfig {
+    let mut config = DeploymentConfig {
+        socket: luwe_audio_mic_gate::config::SocketConfig {
+            path: "/run/luwe/audio-mic-gate/control.sock".into(),
+            group: "luwe-audiod".into(),
+        },
+        authority: luwe_audio_mic_gate::config::AuthorityConfig {
+            unit: "luwe-audio-mic-gate.service".into(),
+        },
+        publisher: luwe_audio_mic_gate::config::PublisherIdentity { uid: 1001 },
+        consumer: luwe_audio_mic_gate::config::ConsumerIdentity {
+            unit: "luwe-audiod.service".into(),
+            uid: 1002,
+        },
+        catalog: luwe_audio_mic_gate::config::CatalogConfig {
+            socket: luwe_audio_mic_gate::config::SocketConfig {
+                path: "/run/luwe/audio-grant/catalog.sock".into(),
+                group: "luwe-audiod".into(),
+            },
+            authority: luwe_audio_mic_gate::config::CatalogAuthorityIdentity {
+                unit: "luwe-audio-grant-authority.service".into(),
+                uid: 1003,
+            },
+        },
+        max_age_ns: 1_000,
+        refresh_ns: 400,
+        grants_path: "/var/lib/luwe-audio-grant/catalog.json".into(),
         sources,
-        1_000,
-        400,
-    );
+    };
     config.publisher.uid = 1001;
     config.consumer.uid = 1002;
     config
@@ -93,11 +120,13 @@ fn observe_gates_samples_before_and_after_a_fresh_read() {
 
 #[test]
 fn slow_readback_past_max_age_is_rejected_before_publishing() {
+    let catalog = standard_catalog();
+    let watch = hardware_microphone_watch(&catalog, SOURCE_HEX);
     let gate = CountingGate::new(GateObservation::Open);
     let clock = StepClock::new(500, 1_200);
     let observation = observe_gates(&[sysfs_gate("a")], &gate, &clock).expect("observation");
     let result = Subscription::begin(
-        standard_watch(),
+        watch,
         SubscriptionLimits {
             max_age_ns: 1_000,
             refresh_ns: 400,
@@ -111,11 +140,13 @@ fn slow_readback_past_max_age_is_rejected_before_publishing() {
 
 #[test]
 fn refresh_uses_a_new_readback_timestamp_instead_of_a_cached_time() {
+    let catalog = standard_catalog();
+    let watch = hardware_microphone_watch(&catalog, SOURCE_HEX);
     let gate = CountingGate::new(GateObservation::Open);
     let clock = StepClock::new(1_000, 10);
     let initial = observe_gates(&[sysfs_gate("a")], &gate, &clock).expect("observation");
     let (mut subscription, first) = Subscription::begin(
-        standard_watch(),
+        watch,
         SubscriptionLimits {
             max_age_ns: 1_000,
             refresh_ns: 400,
@@ -150,11 +181,13 @@ fn refresh_uses_a_new_readback_timestamp_instead_of_a_cached_time() {
 
 #[test]
 fn unreadable_gate_publishes_unknown_immediately_and_recovers_only_with_new_proof() {
+    let catalog = standard_catalog();
+    let watch = hardware_microphone_watch(&catalog, SOURCE_HEX);
     let gate = CountingGate::new(GateObservation::Open);
     let clock = StepClock::new(10_000, 5);
     let initial = observe_gates(&[sysfs_gate("a")], &gate, &clock).expect("observation");
     let (mut subscription, first) = Subscription::begin(
-        standard_watch(),
+        watch,
         SubscriptionLimits {
             max_age_ns: 1_000,
             refresh_ns: 400,
@@ -189,43 +222,75 @@ fn unreadable_gate_publishes_unknown_immediately_and_recovers_only_with_new_proo
 }
 
 #[test]
-fn resolution_uses_current_grant_and_static_source_wiring_only() {
+fn resolution_uses_current_catalog_and_static_source_wiring_only() {
     let sources = vec![
         source_gates(SOURCE_HEX, vec![sysfs_gate("a"), sysfs_gate("b")]),
         source_gates(OTHER_SOURCE_HEX, vec![sysfs_gate("c")]),
     ];
     let config = config_with(sources);
     config.validate().expect("config");
-    let grants = standard_grant();
-    let gates = resolve_endpoint_gates(&config, &grants, &standard_watch()).expect("resolved");
+    let catalog = standard_catalog();
+    let watch = hardware_microphone_watch(&catalog, SOURCE_HEX);
+    let gates = resolve_endpoint_gates(&config, &catalog, &watch).expect("resolved");
     assert_eq!(gates.len(), 2);
     assert!(gates.contains(&sysfs_gate("a")));
     assert!(gates.contains(&sysfs_gate("b")));
     assert!(!gates.contains(&sysfs_gate("c")));
 
-    let mut wrong_source = standard_watch();
+    let mut wrong_source = watch.clone();
     wrong_source.source = id(OTHER_SOURCE_HEX);
-    assert!(resolve_endpoint_gates(&config, &grants, &wrong_source).is_none());
+    assert!(resolve_endpoint_gates(&config, &catalog, &wrong_source).is_none());
 
-    let mut wrong_generation = standard_watch();
-    wrong_generation.endpoint.generation = id(ENDPOINT_GENERATION2);
-    assert!(resolve_endpoint_gates(&config, &grants, &wrong_generation).is_none());
+    let mut wrong_generation = watch.clone();
+    wrong_generation.endpoint.generation =
+        luwe_audio_mic_gate::ids::OpaqueId::from_bytes([0x7a; 16]);
+    assert!(resolve_endpoint_gates(&config, &catalog, &wrong_generation).is_none());
 
-    let empty_grants = GrantRecord {
-        v: GRANT_RECORD_VERSION,
-        grants: vec![],
+    let empty_catalog = luwe_audio_mic_gate::catalog::CatalogSnapshot {
+        group_generation: id(GROUP_HEX),
+        graph_revision: 1,
+        revision: 1,
+        cards: Vec::new(),
+        endpoints: Vec::new(),
     };
-    assert!(resolve_endpoint_gates(&config, &empty_grants, &standard_watch()).is_none());
+    assert!(resolve_endpoint_gates(&config, &empty_catalog, &watch).is_none());
 
     let unwired_config = config_with(vec![]);
-    assert!(resolve_endpoint_gates(&unwired_config, &grants, &standard_watch()).is_none());
+    assert!(resolve_endpoint_gates(&unwired_config, &catalog, &watch).is_none());
+
+    let line_endpoint = catalog
+        .endpoints
+        .iter()
+        .find(|endpoint| {
+            endpoint.kind == luwe_audio_mic_gate::catalog::EndpointKind::HardwareNonMicrophone
+        })
+        .expect("line endpoint");
+    let line_watch = ParsedWatch {
+        card: line_endpoint.card_ref.as_ref().expect("card").clone(),
+        endpoint: line_endpoint.endpoint_ref.clone(),
+        source: id(SOURCE_HEX),
+    };
+    assert!(resolve_endpoint_gates(&config, &catalog, &line_watch).is_none());
+
+    let software_endpoint = catalog
+        .endpoints
+        .iter()
+        .find(|endpoint| endpoint.kind == luwe_audio_mic_gate::catalog::EndpointKind::Software)
+        .expect("software endpoint");
+    let software_watch = ParsedWatch {
+        card: Reference::audio_card(id(CARD_GRAPH_INSTANCE), id(CARD_GRAPH_INSTANCE)),
+        endpoint: software_endpoint.endpoint_ref.clone(),
+        source: id(SOURCE_HEX),
+    };
+    assert!(resolve_endpoint_gates(&config, &catalog, &software_watch).is_none());
 }
 
 #[test]
 fn unwired_gate_state_is_unknown_for_a_matched_endpoint() {
     let config = config_with(vec![source_gates(SOURCE_HEX, vec![GateSpec::None])]);
-    let grants = standard_grant();
-    let gates = resolve_endpoint_gates(&config, &grants, &standard_watch()).expect("resolved");
+    let catalog = standard_catalog();
+    let watch = hardware_microphone_watch(&catalog, SOURCE_HEX);
+    let gates = resolve_endpoint_gates(&config, &catalog, &watch).expect("resolved");
     let gate = CountingGate::new(GateObservation::Unreadable);
     let clock = StepClock::new(1_000, 1);
     let observation = observe_gates(&gates, &gate, &clock).expect("observation");

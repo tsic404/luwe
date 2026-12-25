@@ -13,9 +13,19 @@
     "unit": "luwe-audiod.service",
     "uid": 902
   },
+  "catalog": {
+    "socket": {
+      "path": "/run/luwe/audio-grant/catalog.sock",
+      "group": "luwe-audiod"
+    },
+    "authority": {
+      "unit": "luwe-audio-grant-authority.service",
+      "uid": 903
+    }
+  },
   "max_age_ns": 2000000000,
   "refresh_ns": 500000000,
-  "grants_path": "/etc/luwe/audio-mic-gate/grants.json",
+  "grants_path": "/var/lib/luwe-audio-grant/catalog.json",
   "sources": [
     {
       "source": "00112233445566778899aabbccddeeff",

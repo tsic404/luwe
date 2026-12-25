@@ -62,37 +62,40 @@ printf '  source_mappings=%s\n' "$SOURCE_COUNT"
 printf '  mappings_with_readable_gate=%s\n' "$GATED_SOURCE_COUNT"
 
 echo
-echo "grant record (grants_path):"
+echo "v2 grant catalog copy (grants_path):"
 if [ -e "$GRANTS_PATH" ]; then
   stat -c '  path=%n owner=%U(%u) group=%G(%g) mode=%a size=%s' "$GRANTS_PATH"
   sha256sum "$GRANTS_PATH" | sed 's/^/  sha256: /'
-  if GRANT_SUMMARY="$(python3 - "$GRANTS_PATH" <<'PY'
+  if CATALOG_SUMMARY="$(python3 - "$GRANTS_PATH" <<'PY'
 import json
 import sys
 
 with open(sys.argv[1], "r", encoding="utf-8") as handle:
-    record = json.load(handle)
+    snapshot = json.load(handle)
 
-print(f"version={record['v']}")
-print(f"grant_count={len(record['grants'])}")
-for index, grant in enumerate(record["grants"]):
-    card = grant["card"]
-    endpoints = grant["endpoints"]
-    endpoint_text = ",".join(
-        f"{endpoint['id']}/{endpoint['generation']}" for endpoint in endpoints
-    )
+print(
+    f"group_generation={snapshot['group_generation']} "
+    f"graph_revision={snapshot['graph_revision']} revision={snapshot['revision']} "
+    f"cards={len(snapshot['cards'])} endpoints={len(snapshot['endpoints'])}"
+)
+for index, card in enumerate(snapshot["cards"]):
     print(
-        f"grant[{index}]={grant['grant']} source={grant['source']} "
-        f"card={card['id']}/{card['generation']} endpoints={endpoint_text}"
+        f"card[{index}]={card['card_ref']['id']}/{card['card_ref']['generation']} "
+        f"grant={card['grant']} graph_instance={card['graph_card']['instance']}"
+    )
+for index, endpoint in enumerate(snapshot["endpoints"]):
+    print(
+        f"endpoint[{index}]={endpoint['endpoint_ref']['id']}/{endpoint['endpoint_ref']['generation']} "
+        f"kind={endpoint['kind']} source={endpoint['source']}"
     )
 PY
 )"; then
-    printf '%s\n' "$GRANT_SUMMARY" | sed 's/^/  /'
+    printf '%s\n' "$CATALOG_SUMMARY" | sed 's/^/  /'
   else
-    echo "  $GRANTS_PATH is invalid or unreadable (fail-closed)"
+    echo "  $GRANTS_PATH is not a valid v2 catalog (fail-closed; v1 is never accepted)"
   fi
 else
-  echo "  $GRANTS_PATH is missing (fail-closed)"
+  echo "  $GRANTS_PATH is missing (fail-closed until the authority registers a current catalog)"
 fi
 
 echo
