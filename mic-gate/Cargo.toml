@@ -17,6 +17,10 @@ path = "src/main.rs"
 name = "luwe-audio-mic-gate-watch"
 path = "src/bin/mic_gate_watch.rs"
 
+[[bin]]
+name = "luwe-audio-grant-authority"
+path = "src/bin/grant_authority.rs"
+
 [dependencies]
 libc = "0.2"
 serde = { version = "1", features = ["derive"] }

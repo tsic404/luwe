@@ -69,9 +69,15 @@ declared for these repositories.
 
 ## Release-side audio components
 
-- `mic-gate/`: the publisher for the physical microphone gate on the managed
-  audio profile, with contract tests and a read-only subscription observer.
-- `docs/ops/audio-mic-gate.md`: protected configuration, install and upgrade
-  procedure, fail-closed behavior and evidence readback.
-- `docs/ref/audio-mic-gate.md`: the v1 read-only delivery contract consumed by
-  `luwe-audiod`.
+- `mic-gate/`: the managed audio device grant authority
+  (`luwe-audio-grant-authority`), the physical microphone gate publisher and its
+  read-only subscription observer, with contract tests over real
+  `SOCK_SEQPACKET` exchange and gate endpoints.
+- `docs/ops/audio-grant-authority.md`: protected grant authority records,
+  catalog copy ownership, install/upgrade, withdrawals and diagnostics.
+- `docs/ops/audio-mic-gate.md`: publisher protected configuration, install and
+  upgrade procedure, fail-closed behavior and evidence readback.
+- `docs/ref/audio-grant-catalog.md`: the v2 grant catalog, candidate/snapshot
+  exchange schemas and identity rules consumed by `luwe-audiod`.
+- `docs/ref/audio-mic-gate.md`: the unchanged v1 gate `watch`/`state` delivery
+  contract; its v1 grant record is historical and not accepted as proof.

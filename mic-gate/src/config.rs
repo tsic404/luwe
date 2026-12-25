@@ -11,7 +11,10 @@ use crate::gate::is_allowed_hardware_gate_path;
 use crate::ids::OpaqueId;
 
 pub const DEFAULT_CONFIG_PATH: &str = "/etc/luwe/audio-mic-gate.json";
-pub const DEFAULT_GRANTS_PATH: &str = "/etc/luwe/audio-mic-gate/grants.json";
+pub const DEFAULT_GRANTS_PATH: &str = "/var/lib/luwe-audio-grant/catalog.json";
+pub const DEFAULT_CATALOG_SOCKET_PATH: &str = "/run/luwe/audio-grant/catalog.sock";
+pub const DEFAULT_AUTHORITY_CONFIG_PATH: &str = "/etc/luwe/audio-grant-authority.json";
+pub const DEFAULT_DEVICE_GRANTS_PATH: &str = "/etc/luwe/audio-device-grants.json";
 pub const MAX_CONFIG_BYTES: usize = 256 * 1024;
 const MAX_UNIX_SOCKET_PATH_BYTES: usize = 107;
 const MAX_FILE_PATH_BYTES: usize = 256;
@@ -26,10 +29,27 @@ pub struct DeploymentConfig {
     pub authority: AuthorityConfig,
     pub publisher: PublisherIdentity,
     pub consumer: ConsumerIdentity,
+    pub catalog: CatalogConfig,
     pub max_age_ns: u64,
     pub refresh_ns: u64,
     pub grants_path: String,
     pub sources: Vec<SourceGates>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CatalogAuthorityIdentity {
+    pub unit: String,
+    pub uid: u32,
+}
+
+/// Publisher-side view of the grant catalog exchange: where the authority
+/// socket lives and which system service instance owns it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CatalogConfig {
+    pub socket: SocketConfig,
+    pub authority: CatalogAuthorityIdentity,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -76,6 +96,34 @@ pub enum GateSpec {
         open: String,
         blocked: String,
     },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AuthorityIdentity {
+    pub unit: String,
+    pub uid: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PeerIdentity {
+    pub unit: String,
+    pub uid: u32,
+}
+
+/// Protected deployment configuration for the managed audio device grant
+/// authority: its own system service identity, the two authenticated peers,
+/// the writable catalog copy and the read-only managed device grant record.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AuthorityDeploymentConfig {
+    pub socket: SocketConfig,
+    pub authority: AuthorityIdentity,
+    pub audiod: PeerIdentity,
+    pub publisher: PeerIdentity,
+    pub grants_path: String,
+    pub device_grants_path: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -140,10 +188,35 @@ impl DeploymentConfig {
         validate_group_name(&self.socket.group)?;
         validate_unit_name("authority.unit", &self.authority.unit)?;
         validate_unit_name("consumer.unit", &self.consumer.unit)?;
+        validate_socket_path(&self.catalog.socket.path)?;
+        validate_group_name(&self.catalog.socket.group)?;
+        validate_unit_name("catalog.authority.unit", &self.catalog.authority.unit)?;
         if self.publisher.uid == self.consumer.uid {
             return Err(invalid(
                 "publisher.uid",
                 "publisher and consumer must be distinct system identities",
+            ));
+        }
+        if self.catalog.authority.uid == self.publisher.uid
+            || self.catalog.authority.uid == self.consumer.uid
+        {
+            return Err(invalid(
+                "catalog.authority.uid",
+                "the grant authority must be a distinct system identity from publisher and consumer",
+            ));
+        }
+        if self.catalog.authority.unit == self.authority.unit
+            || self.catalog.authority.unit == self.consumer.unit
+        {
+            return Err(invalid(
+                "catalog.authority.unit",
+                "the grant authority must be a distinct service unit from publisher and consumer",
+            ));
+        }
+        if self.catalog.socket.path == self.socket.path {
+            return Err(invalid(
+                "catalog.socket.path",
+                "must not share the gate control socket path",
             ));
         }
         if self.max_age_ns == 0 {
@@ -156,10 +229,10 @@ impl DeploymentConfig {
             ));
         }
         validate_file_path("grants_path", &self.grants_path)?;
-        if self.grants_path == self.socket.path {
+        if self.grants_path == self.socket.path || self.grants_path == self.catalog.socket.path {
             return Err(invalid(
                 "grants_path",
-                "must not share the control socket path",
+                "must not share a control or catalog socket path",
             ));
         }
         let mut seen_sources: BTreeMap<OpaqueId, ()> = BTreeMap::new();
@@ -196,6 +269,53 @@ impl DeploymentConfig {
             .iter()
             .find(|entry| entry.source == source)
             .map(|entry| entry.gates.as_slice())
+    }
+}
+
+impl AuthorityDeploymentConfig {
+    pub fn from_json(bytes: &[u8]) -> Result<Self, ConfigError> {
+        let config: Self =
+            serde_json::from_slice(bytes).map_err(|err| ConfigError::Json(err.to_string()))?;
+        config.validate()?;
+        Ok(config)
+    }
+
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        validate_socket_path(&self.socket.path)?;
+        validate_group_name(&self.socket.group)?;
+        validate_unit_name("authority.unit", &self.authority.unit)?;
+        validate_unit_name("audiod.unit", &self.audiod.unit)?;
+        validate_unit_name("publisher.unit", &self.publisher.unit)?;
+        if self.authority.unit == self.audiod.unit
+            || self.authority.unit == self.publisher.unit
+            || self.audiod.unit == self.publisher.unit
+        {
+            return Err(invalid(
+                "authority.unit",
+                "authority, audiod and publisher must be distinct service units",
+            ));
+        }
+        if self.authority.uid == self.audiod.uid
+            || self.authority.uid == self.publisher.uid
+            || self.audiod.uid == self.publisher.uid
+        {
+            return Err(invalid(
+                "authority.uid",
+                "authority, audiod and publisher must have distinct system identities",
+            ));
+        }
+        validate_file_path("grants_path", &self.grants_path)?;
+        validate_file_path("device_grants_path", &self.device_grants_path)?;
+        if self.grants_path == self.socket.path
+            || self.device_grants_path == self.socket.path
+            || self.grants_path == self.device_grants_path
+        {
+            return Err(invalid(
+                "grants_path",
+                "grants_path, device_grants_path and the exchange socket path must differ",
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -440,6 +560,50 @@ impl ConfigSource for ProtectedFileConfig {
     }
 }
 
+pub fn load_protected_authority_config(
+    path: &Path,
+    expected_owner_uid: u32,
+) -> Result<AuthorityDeploymentConfig, ConfigError> {
+    let bytes = read_protected_bytes(path, expected_owner_uid)?;
+    AuthorityDeploymentConfig::from_json(&bytes)
+}
+
+pub trait AuthorityConfigSource: Send {
+    fn load(&mut self) -> Result<AuthorityDeploymentConfig, ConfigError>;
+
+    fn watch_path(&self) -> Option<&Path> {
+        None
+    }
+}
+
+pub struct ProtectedFileAuthorityConfig {
+    path: PathBuf,
+    expected_owner_uid: u32,
+}
+
+impl ProtectedFileAuthorityConfig {
+    pub fn new(path: impl Into<PathBuf>, expected_owner_uid: u32) -> Self {
+        Self {
+            path: path.into(),
+            expected_owner_uid,
+        }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl AuthorityConfigSource for ProtectedFileAuthorityConfig {
+    fn load(&mut self) -> Result<AuthorityDeploymentConfig, ConfigError> {
+        load_protected_authority_config(&self.path, self.expected_owner_uid)
+    }
+
+    fn watch_path(&self) -> Option<&Path> {
+        Some(&self.path)
+    }
+}
+
 pub fn sample_config_json() -> String {
     let config = DeploymentConfig {
         socket: SocketConfig {
@@ -454,6 +618,16 @@ pub fn sample_config_json() -> String {
             unit: "luwe-audiod.service".into(),
             uid: 1002,
         },
+        catalog: CatalogConfig {
+            socket: SocketConfig {
+                path: DEFAULT_CATALOG_SOCKET_PATH.into(),
+                group: "luwe-audiod".into(),
+            },
+            authority: CatalogAuthorityIdentity {
+                unit: "luwe-audio-grant-authority.service".into(),
+                uid: 1003,
+            },
+        },
         max_age_ns: 2_000_000_000,
         refresh_ns: 500_000_000,
         grants_path: DEFAULT_GRANTS_PATH.into(),
@@ -463,6 +637,30 @@ pub fn sample_config_json() -> String {
         }],
     };
     serde_json::to_string_pretty(&config).expect("sample config serializes")
+}
+
+pub fn sample_authority_config_json() -> String {
+    let config = AuthorityDeploymentConfig {
+        socket: SocketConfig {
+            path: DEFAULT_CATALOG_SOCKET_PATH.into(),
+            group: "luwe-audiod".into(),
+        },
+        authority: AuthorityIdentity {
+            unit: "luwe-audio-grant-authority.service".into(),
+            uid: 1003,
+        },
+        audiod: PeerIdentity {
+            unit: "luwe-audiod.service".into(),
+            uid: 1002,
+        },
+        publisher: PeerIdentity {
+            unit: "luwe-audio-mic-gate.service".into(),
+            uid: 1001,
+        },
+        grants_path: DEFAULT_GRANTS_PATH.into(),
+        device_grants_path: DEFAULT_DEVICE_GRANTS_PATH.into(),
+    };
+    serde_json::to_string_pretty(&config).expect("sample authority config serializes")
 }
 
 pub fn socket_path(config: &DeploymentConfig) -> PathBuf {
@@ -501,11 +699,53 @@ mod tests {
         assert_eq!(config.grants_path, DEFAULT_GRANTS_PATH);
         let value = serde_json::to_value(&config).expect("json");
         let object = value.as_object().expect("object");
-        assert_eq!(object.len(), 8);
+        assert_eq!(object.len(), 9);
+        assert!(object.contains_key("catalog"));
         assert!(object.contains_key("grants_path"));
         assert!(object.contains_key("max_age_ns"));
         assert!(object.contains_key("refresh_ns"));
         assert!(object.contains_key("sources"));
+    }
+
+    #[test]
+    fn catalog_identity_and_socket_must_be_distinct_from_gate_peers() {
+        let mut config = valid_config();
+        config.catalog.authority.uid = config.consumer.uid;
+        assert!(config.validate().is_err());
+
+        let mut config = valid_config();
+        config.catalog.authority.unit = config.authority.unit.clone();
+        assert!(config.validate().is_err());
+
+        let mut config = valid_config();
+        config.catalog.socket.path = config.socket.path.clone();
+        assert!(config.validate().is_err());
+
+        let mut config = valid_config();
+        config.grants_path = config.catalog.socket.path.clone();
+        assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn authority_config_requires_distinct_unit_and_uid_identities() {
+        let config =
+            AuthorityDeploymentConfig::from_json(sample_authority_config_json().as_bytes())
+                .expect("sample authority config");
+        assert_eq!(config.socket.path, DEFAULT_CATALOG_SOCKET_PATH);
+        assert_eq!(config.grants_path, DEFAULT_GRANTS_PATH);
+        assert_eq!(config.device_grants_path, DEFAULT_DEVICE_GRANTS_PATH);
+
+        let mut same_uid = config.clone();
+        same_uid.publisher.uid = same_uid.audiod.uid;
+        assert!(same_uid.validate().is_err());
+
+        let mut same_unit = config.clone();
+        same_unit.audiod.unit = same_unit.publisher.unit.clone();
+        assert!(same_unit.validate().is_err());
+
+        let mut colliding_paths = config;
+        colliding_paths.grants_path = colliding_paths.device_grants_path.clone();
+        assert!(colliding_paths.validate().is_err());
     }
 
     #[test]

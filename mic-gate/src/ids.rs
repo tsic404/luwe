@@ -10,6 +10,7 @@ pub const CAPTURE_ENDPOINT_KIND: &str = "capture_endpoint";
 pub enum IdError {
     Length,
     Character,
+    Entropy,
 }
 
 impl fmt::Display for IdError {
@@ -19,6 +20,7 @@ impl fmt::Display for IdError {
             IdError::Character => {
                 formatter.write_str("128-bit identifier must be lowercase hexadecimal")
             }
+            IdError::Entropy => formatter.write_str("kernel random source is unavailable"),
         }
     }
 }
@@ -56,6 +58,42 @@ impl OpaqueId {
             text.push(DIGITS[(byte & 0x0f) as usize] as char);
         }
         text
+    }
+
+    pub fn random() -> Result<Self, IdError> {
+        let mut bytes = [0u8; 16];
+        let mut filled = 0usize;
+        while filled < bytes.len() {
+            let remaining = bytes.len() - filled;
+            let result = unsafe {
+                libc::getrandom(
+                    bytes[filled..].as_mut_ptr() as *mut libc::c_void,
+                    remaining,
+                    0,
+                )
+            };
+            if result < 0 {
+                let error = std::io::Error::last_os_error();
+                if error.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(IdError::Entropy);
+            }
+            filled += result as usize;
+        }
+        Ok(Self(bytes))
+    }
+}
+
+pub trait IdGenerator: Send + Sync {
+    fn next(&self) -> Result<OpaqueId, IdError>;
+}
+
+pub struct OsIdGenerator;
+
+impl IdGenerator for OsIdGenerator {
+    fn next(&self) -> Result<OpaqueId, IdError> {
+        OpaqueId::random()
     }
 }
 

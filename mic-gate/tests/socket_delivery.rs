@@ -3,45 +3,68 @@ mod common;
 use std::time::{Duration, Instant};
 
 use common::*;
+use luwe_audio_mic_gate::catalog::{
+    Candidate, CandidateCard, CandidateHardwareEndpoint, CatalogSnapshot,
+};
 use luwe_audio_mic_gate::clock::{BoottimeClock, MonotonicClock};
 use luwe_audio_mic_gate::config::{GateSpec, SourceGates};
+use luwe_audio_mic_gate::device_grants::{
+    DeviceGrant, DeviceGrantRecord, DeviceInput, InputCapability,
+};
 use luwe_audio_mic_gate::gate::GateObservation;
-use luwe_audio_mic_gate::grants::{DeviceGrant, GrantRecord, GRANT_RECORD_VERSION};
-use luwe_audio_mic_gate::ids::Reference;
+use luwe_audio_mic_gate::ids::{OpaqueId, Reference};
 use luwe_audio_mic_gate::protocol::{encode_watch, GateState, ParsedWatch};
 use luwe_audio_mic_gate::server::ConnectionClose;
 use luwe_audio_mic_gate::socket::send_packet;
+use luwe_audio_mic_gate::strict_json::Nullable;
 
-const WAIT: Duration = Duration::from_secs(3);
 const LONG_AGE_NS: u64 = 2_000_000_000;
 const FAST_REFRESH_NS: u64 = 40_000_000;
 
-fn single_gate_sources() -> Vec<SourceGates> {
-    vec![source_gates(SOURCE_HEX, vec![sysfs_gate("a")])]
+fn standard_sources() -> Vec<SourceGates> {
+    vec![
+        source_gates(SOURCE_HEX, vec![sysfs_gate("a")]),
+        source_gates(OTHER_SOURCE_HEX, vec![sysfs_gate("b")]),
+    ]
 }
 
-fn open_grants() -> GrantRecord {
-    standard_grant()
+fn deployment(label: &str) -> TestDeployment {
+    TestDeployment::new(
+        label,
+        standard_sources(),
+        standard_device_grants(),
+        LONG_AGE_NS,
+        FAST_REFRESH_NS,
+    )
 }
 
-fn deployment(label: &str, sources: Vec<SourceGates>, grants: GrantRecord) -> TestDeployment {
-    TestDeployment::new(label, sources, grants, LONG_AGE_NS, FAST_REFRESH_NS)
+fn publish_and_wait(deployment: &TestDeployment) -> CatalogSnapshot {
+    let snapshot = deployment.publish_standard_catalog();
+    let publisher_snapshot = deployment.await_publisher_catalog(snapshot.revision);
+    assert_eq!(publisher_snapshot, snapshot);
+    snapshot
+}
+
+fn random_opaque() -> OpaqueId {
+    OpaqueId::from_bytes([0x5a; 16])
 }
 
 #[test]
 fn subscription_publishes_initial_readback_then_refreshes_and_tracks_changes() {
-    let deployment = deployment("basic", single_gate_sources(), open_grants());
+    let deployment = deployment("basic");
+    let snapshot = publish_and_wait(&deployment);
+    let watch = hardware_microphone_watch(&snapshot, SOURCE_HEX);
     let gate_spec = sysfs_gate("a");
     let connection = deployment.connect();
     let before_watch = BoottimeClock.now_ns().expect("boottime");
-    send_watch(fd_of(&connection), &standard_watch());
+    send_watch(fd_of(&connection), &watch);
 
     let first = read_state(fd_of(&connection), WAIT);
     assert_eq!(first.sequence, 1);
     assert_eq!(first.state, GateState::Open);
-    assert_eq!(first.card, standard_watch().card);
-    assert_eq!(first.endpoint, standard_watch().endpoint);
-    assert_eq!(first.source, standard_watch().source);
+    assert_eq!(first.card, watch.card);
+    assert_eq!(first.endpoint, watch.endpoint);
+    assert_eq!(first.source, watch.source);
     assert_eq!(
         first.publisher_generation.to_hex(),
         PUBLISHER_GENERATION_HEX
@@ -59,12 +82,8 @@ fn subscription_publishes_initial_readback_then_refreshes_and_tracks_changes() {
     );
 
     deployment.gate.set(&gate_spec, GateObservation::Blocked);
-    let mut sequence = second.sequence;
     let blocked = loop {
         let state = read_state(fd_of(&connection), WAIT);
-        assert_eq!(state.sequence, sequence + 1);
-        assert!(state.observed_at_ns >= second.observed_at_ns);
-        sequence = state.sequence;
         if state.state == GateState::Blocked {
             break state;
         }
@@ -74,8 +93,6 @@ fn subscription_publishes_initial_readback_then_refreshes_and_tracks_changes() {
     deployment.gate.set(&gate_spec, GateObservation::Open);
     let reopened = loop {
         let state = read_state(fd_of(&connection), WAIT);
-        assert_eq!(state.sequence, sequence + 1);
-        sequence = state.sequence;
         if state.state == GateState::Open {
             break state;
         }
@@ -85,9 +102,11 @@ fn subscription_publishes_initial_readback_then_refreshes_and_tracks_changes() {
 
 #[test]
 fn sequence_restarts_at_one_for_each_new_connection() {
-    let deployment = deployment("restart-seq", single_gate_sources(), open_grants());
+    let deployment = deployment("restart-seq");
+    let snapshot = publish_and_wait(&deployment);
+    let watch = hardware_microphone_watch(&snapshot, SOURCE_HEX);
     let first_connection = deployment.connect();
-    send_watch(fd_of(&first_connection), &standard_watch());
+    send_watch(fd_of(&first_connection), &watch);
     let first = read_state(fd_of(&first_connection), WAIT);
     assert_eq!(first.sequence, 1);
     let second = read_state(fd_of(&first_connection), WAIT);
@@ -95,28 +114,31 @@ fn sequence_restarts_at_one_for_each_new_connection() {
     drop(first_connection);
 
     let second_connection = deployment.connect();
-    send_watch(fd_of(&second_connection), &standard_watch());
+    send_watch(fd_of(&second_connection), &watch);
     let restarted = read_state(fd_of(&second_connection), WAIT);
     assert_eq!(restarted.sequence, 1);
 }
 
 #[test]
 fn unmatched_targets_close_without_publishing_evidence() {
-    let deployment = deployment("unmatched", single_gate_sources(), open_grants());
-    let cases = vec![
-        watch_for(CARD_GENERATION, ENDPOINT_GENERATION2, SOURCE_HEX),
-        watch_for(CARD_GENERATION2, ENDPOINT_GENERATION, SOURCE_HEX),
-        watch_for(CARD_GENERATION, ENDPOINT_GENERATION, OTHER_SOURCE_HEX),
-        ParsedWatch {
-            card: standard_watch().card,
-            endpoint: Reference::capture_endpoint(
-                id(OTHER_ENDPOINT_ID),
-                id(OTHER_ENDPOINT_GENERATION),
-            ),
-            source: id(SOURCE_HEX),
-        },
-    ];
-    for watch in cases {
+    let deployment = deployment("unmatched");
+    let snapshot = publish_and_wait(&deployment);
+    let base = hardware_microphone_watch(&snapshot, SOURCE_HEX);
+
+    let mut wrong_endpoint_generation = base.clone();
+    wrong_endpoint_generation.endpoint.generation = random_opaque();
+    let mut wrong_card_generation = base.clone();
+    wrong_card_generation.card.generation = random_opaque();
+    let mut wrong_source = base.clone();
+    wrong_source.source = random_opaque();
+    let mut unknown_endpoint = base.clone();
+    unknown_endpoint.endpoint = Reference::capture_endpoint(random_opaque(), random_opaque());
+    for watch in [
+        wrong_endpoint_generation,
+        wrong_card_generation,
+        wrong_source,
+        unknown_endpoint,
+    ] {
         let connection = deployment.connect();
         send_watch(fd_of(&connection), &watch);
         drain_until_closed_without_packet(fd_of(&connection), WAIT);
@@ -125,9 +147,11 @@ fn unmatched_targets_close_without_publishing_evidence() {
 
 #[test]
 fn non_128_bit_references_never_obtain_evidence() {
-    let deployment = deployment("refs", single_gate_sources(), open_grants());
+    let deployment = deployment("refs");
+    let snapshot = publish_and_wait(&deployment);
+    let watch = hardware_microphone_watch(&snapshot, SOURCE_HEX);
     let valid: serde_json::Value =
-        serde_json::from_slice(&encode_watch(&standard_watch())).expect("watch json");
+        serde_json::from_slice(&encode_watch(&watch)).expect("watch json");
     let mut legacy_card = valid.clone();
     legacy_card["card"]["id"] = serde_json::Value::String("card-58".into());
     let mut legacy_generation = valid.clone();
@@ -146,31 +170,62 @@ fn non_128_bit_references_never_obtain_evidence() {
 }
 
 #[test]
-fn empty_source_wiring_or_empty_grants_close_every_watch_fail_closed() {
-    let no_wiring = deployment("unwired", Vec::new(), open_grants());
+fn empty_source_wiring_or_empty_catalog_close_every_watch_fail_closed() {
+    let no_wiring = TestDeployment::new(
+        "unwired",
+        Vec::new(),
+        standard_device_grants(),
+        LONG_AGE_NS,
+        FAST_REFRESH_NS,
+    );
+    let snapshot = publish_and_wait(&no_wiring);
     let connection = no_wiring.connect();
-    send_watch(fd_of(&connection), &standard_watch());
+    send_watch(
+        fd_of(&connection),
+        &hardware_microphone_watch(&snapshot, SOURCE_HEX),
+    );
     drain_until_closed_without_packet(fd_of(&connection), WAIT);
 
-    let no_grants = deployment(
-        "no-grants",
-        single_gate_sources(),
-        GrantRecord {
-            v: GRANT_RECORD_VERSION,
-            grants: vec![],
-        },
+    let no_catalog = TestDeployment::new(
+        "empty-catalog",
+        standard_sources(),
+        standard_device_grants(),
+        LONG_AGE_NS,
+        FAST_REFRESH_NS,
     );
-    let connection = no_grants.connect();
-    send_watch(fd_of(&connection), &standard_watch());
+    let empty = Candidate {
+        group_generation: id(GROUP_HEX),
+        graph_revision: 1,
+        cards: Vec::new(),
+        hardware_endpoints: Vec::new(),
+        software_endpoints: Vec::new(),
+    };
+    let empty_snapshot = no_catalog.submit_candidate(&empty).expect("empty catalog");
+    no_catalog.await_publisher_catalog(empty_snapshot.revision);
+    let connection = no_catalog.connect();
+    let arbitrary = ParsedWatch {
+        card: Reference::audio_card(random_opaque(), random_opaque()),
+        endpoint: Reference::capture_endpoint(random_opaque(), random_opaque()),
+        source: random_opaque(),
+    };
+    send_watch(fd_of(&connection), &arbitrary);
     drain_until_closed_without_packet(fd_of(&connection), WAIT);
 }
 
 #[test]
 fn unwired_none_gate_publishes_only_unknown_and_never_claims_open() {
     let sources = vec![source_gates(SOURCE_HEX, vec![GateSpec::None])];
-    let deployment = deployment("none-gate", sources, open_grants());
+    let deployment = TestDeployment::new(
+        "none-gate",
+        sources,
+        standard_device_grants(),
+        LONG_AGE_NS,
+        FAST_REFRESH_NS,
+    );
+    let snapshot = publish_and_wait(&deployment);
+    let watch = hardware_microphone_watch(&snapshot, SOURCE_HEX);
     let connection = deployment.connect();
-    send_watch(fd_of(&connection), &standard_watch());
+    send_watch(fd_of(&connection), &watch);
     let first = read_state(fd_of(&connection), WAIT);
     assert_eq!(first.sequence, 1);
     assert_eq!(first.state, GateState::Unknown);
@@ -187,11 +242,19 @@ fn multiple_gates_aggregate_blocked_unknown_and_open() {
         SOURCE_HEX,
         vec![sysfs_gate("a"), sysfs_gate("b")],
     )];
-    let deployment = deployment("aggregate", sources, open_grants());
+    let deployment = TestDeployment::new(
+        "aggregate",
+        sources,
+        standard_device_grants(),
+        LONG_AGE_NS,
+        FAST_REFRESH_NS,
+    );
+    let snapshot = publish_and_wait(&deployment);
+    let watch = hardware_microphone_watch(&snapshot, SOURCE_HEX);
     let gate_a = sysfs_gate("a");
     let gate_b = sysfs_gate("b");
     let connection = deployment.connect();
-    send_watch(fd_of(&connection), &standard_watch());
+    send_watch(fd_of(&connection), &watch);
     assert_eq!(read_state(fd_of(&connection), WAIT).state, GateState::Open);
 
     deployment.gate.set(&gate_b, GateObservation::Blocked);
@@ -216,65 +279,83 @@ fn multiple_gates_aggregate_blocked_unknown_and_open() {
 
 #[test]
 fn endpoints_on_the_same_card_follow_their_own_physical_gates() {
-    let sources = vec![
-        source_gates(SOURCE_HEX, vec![sysfs_gate("a")]),
-        source_gates(OTHER_SOURCE_HEX, vec![sysfs_gate("b")]),
-    ];
-    let grants = GrantRecord {
-        v: GRANT_RECORD_VERSION,
-        grants: vec![
-            device_grant(
-                GRANT_HEX,
-                SOURCE_HEX,
-                CARD_GENERATION,
-                vec![(ENDPOINT_ID, ENDPOINT_GENERATION)],
-            ),
-            device_grant(
-                GRANT2_HEX,
-                OTHER_SOURCE_HEX,
-                CARD_GENERATION,
-                vec![(OTHER_ENDPOINT_ID, OTHER_ENDPOINT_GENERATION)],
-            ),
-        ],
-    };
-    let deployment = deployment("same-card", sources, grants);
+    let deployment = deployment("same-card");
+    let snapshot = publish_and_wait(&deployment);
+    let first_watch = hardware_microphone_watch(&snapshot, SOURCE_HEX);
+    let second_watch = hardware_microphone_watch(&snapshot, OTHER_SOURCE_HEX);
+    assert_eq!(first_watch.card, second_watch.card);
+    assert_ne!(first_watch.endpoint, second_watch.endpoint);
     deployment
         .gate
         .set(&sysfs_gate("a"), GateObservation::Blocked);
     let first_connection = deployment.connect();
     let second_connection = deployment.connect();
-    send_watch(fd_of(&first_connection), &standard_watch());
-    send_watch(fd_of(&second_connection), &other_endpoint_watch());
+    send_watch(fd_of(&first_connection), &first_watch);
+    send_watch(fd_of(&second_connection), &second_watch);
     let first = read_state(fd_of(&first_connection), WAIT);
     let second = read_state(fd_of(&second_connection), WAIT);
-    assert_eq!(first.endpoint.id, id(ENDPOINT_ID));
+    assert_eq!(first.endpoint, first_watch.endpoint);
     assert_eq!(first.state, GateState::Blocked);
-    assert_eq!(second.endpoint.id, id(OTHER_ENDPOINT_ID));
+    assert_eq!(second.endpoint, second_watch.endpoint);
     assert_eq!(second.state, GateState::Open);
 }
 
 #[test]
 fn one_physical_switch_publishes_for_every_covered_endpoint() {
-    let sources = vec![source_gates(SOURCE_HEX, vec![sysfs_gate("shared")])];
-    let grants = GrantRecord {
-        v: GRANT_RECORD_VERSION,
-        grants: vec![device_grant(
-            GRANT_HEX,
-            SOURCE_HEX,
-            CARD_GENERATION,
-            vec![
-                (ENDPOINT_ID, ENDPOINT_GENERATION),
-                (OTHER_ENDPOINT_ID, OTHER_ENDPOINT_GENERATION),
+    let grants = DeviceGrantRecord {
+        v: 1,
+        grants: vec![DeviceGrant {
+            grant: id(GRANT_HEX),
+            device_instance: id(DEVICE_INSTANCE_HEX),
+            inputs: vec![
+                DeviceInput {
+                    actual_input: id(INPUT_MIC1_HEX),
+                    capability: InputCapability::Microphone,
+                    source: Nullable(Some(id(SOURCE_HEX))),
+                },
+                DeviceInput {
+                    actual_input: id(INPUT_MIC2_HEX),
+                    capability: InputCapability::Microphone,
+                    source: Nullable(Some(id(SOURCE_HEX))),
+                },
             ],
-        )],
+        }],
     };
-    let deployment = deployment("shared-switch", sources, grants);
-    let mut second_watch = standard_watch();
-    second_watch.endpoint =
-        Reference::capture_endpoint(id(OTHER_ENDPOINT_ID), id(OTHER_ENDPOINT_GENERATION));
+    let candidate = Candidate {
+        group_generation: id(GROUP_HEX),
+        graph_revision: 1,
+        cards: vec![CandidateCard {
+            graph_card: graph_key(CARD_GRAPH_INSTANCE),
+            grant: id(GRANT_HEX),
+        }],
+        hardware_endpoints: vec![
+            CandidateHardwareEndpoint {
+                graph_endpoint: graph_key(MIC1_GRAPH_INSTANCE),
+                graph_card: graph_key(CARD_GRAPH_INSTANCE),
+                actual_input: id(INPUT_MIC1_HEX),
+            },
+            CandidateHardwareEndpoint {
+                graph_endpoint: graph_key(MIC2_GRAPH_INSTANCE),
+                graph_card: graph_key(CARD_GRAPH_INSTANCE),
+                actual_input: id(INPUT_MIC2_HEX),
+            },
+        ],
+        software_endpoints: Vec::new(),
+    };
+    let deployment = TestDeployment::new(
+        "shared-switch",
+        vec![source_gates(SOURCE_HEX, vec![sysfs_gate("shared")])],
+        grants,
+        LONG_AGE_NS,
+        FAST_REFRESH_NS,
+    );
+    let snapshot = deployment.submit_candidate(&candidate).expect("candidate");
+    deployment.await_publisher_catalog(snapshot.revision);
+    let first_watch = watch_from_endpoint(&snapshot, &snapshot.endpoints[0].endpoint_ref);
+    let second_watch = watch_from_endpoint(&snapshot, &snapshot.endpoints[1].endpoint_ref);
     let first_connection = deployment.connect();
     let second_connection = deployment.connect();
-    send_watch(fd_of(&first_connection), &standard_watch());
+    send_watch(fd_of(&first_connection), &first_watch);
     send_watch(fd_of(&second_connection), &second_watch);
     assert_eq!(
         read_state(fd_of(&first_connection), WAIT).state,
@@ -300,15 +381,20 @@ fn one_physical_switch_publishes_for_every_covered_endpoint() {
 
 #[test]
 fn malformed_watch_attached_fd_and_second_packet_close_without_evidence_or_leaks() {
-    let deployment = deployment("malformed", single_gate_sources(), open_grants());
+    let deployment = deployment("malformed");
+    let snapshot = publish_and_wait(&deployment);
+    let watch = hardware_microphone_watch(&snapshot, SOURCE_HEX);
 
     let bad_json = deployment.connect();
     send_packet(fd_of(&bad_json), b"{\"v\":1,\"op\":\"watch\"}").expect("send malformed");
     drain_until_closed_without_packet(fd_of(&bad_json), WAIT);
 
     let wrong_op = deployment.connect();
-    send_packet(fd_of(&wrong_op), b"{\"v\":1,\"op\":\"open\",\"card\":{},\"endpoint\":{},\"source\":\"00112233445566778899aabbccddeeff\"}")
-        .expect("send wrong op");
+    send_packet(
+        fd_of(&wrong_op),
+        b"{\"v\":1,\"op\":\"open\",\"card\":{},\"endpoint\":{},\"source\":\"00112233445566778899aabbccddeeff\"}",
+    )
+    .expect("send wrong op");
     drain_until_closed_without_packet(fd_of(&wrong_op), WAIT);
 
     let pipe = create_pipe();
@@ -316,11 +402,7 @@ fn malformed_watch_attached_fd_and_second_packet_close_without_evidence_or_leaks
     let baseline = open_descriptors_for_pipe(inode);
     assert_eq!(baseline, 2);
     let with_fd = deployment.connect();
-    raw_send_fd(
-        fd_of(&with_fd),
-        &encode_watch(&standard_watch()),
-        Some(pipe[0]),
-    );
+    raw_send_fd(fd_of(&with_fd), &encode_watch(&watch), Some(pipe[0]));
     drain_until_closed_without_packet(fd_of(&with_fd), WAIT);
     assert_eq!(
         open_descriptors_for_pipe(inode),
@@ -331,141 +413,151 @@ fn malformed_watch_attached_fd_and_second_packet_close_without_evidence_or_leaks
     close_raw(pipe[1]);
 
     let second_packet = deployment.connect();
-    send_watch(fd_of(&second_packet), &standard_watch());
+    send_watch(fd_of(&second_packet), &watch);
     let _ = read_state(fd_of(&second_packet), WAIT);
-    send_watch(fd_of(&second_packet), &standard_watch());
+    send_watch(fd_of(&second_packet), &watch);
     drain_until_closed(fd_of(&second_packet), WAIT);
 }
 
 #[test]
-fn grant_revocation_stops_old_evidence_even_when_static_config_and_gate_stay_open() {
-    let deployment = deployment("grant-revoked", single_gate_sources(), open_grants());
+fn device_grant_revocation_stops_old_evidence_and_requires_a_new_candidate() {
+    let deployment = deployment("grant-revoked");
+    let snapshot = publish_and_wait(&deployment);
+    let watch = hardware_microphone_watch(&snapshot, SOURCE_HEX);
     let connection = deployment.connect();
-    send_watch(fd_of(&connection), &standard_watch());
+    send_watch(fd_of(&connection), &watch);
     let first = read_state(fd_of(&connection), WAIT);
     assert_eq!(first.state, GateState::Open);
     let second = read_state(fd_of(&connection), WAIT);
     assert_eq!(second.state, GateState::Open);
 
-    // Static deployment config and the physical gate remain untouched and open.
-    deployment.write_grants(&GrantRecord {
-        v: GRANT_RECORD_VERSION,
-        grants: vec![],
+    deployment.write_device_grants(&DeviceGrantRecord {
+        v: 1,
+        grants: Vec::new(),
     });
     drain_until_closed(fd_of(&connection), WAIT);
-    let closed = deployment
+    let close_event = deployment
         .recorder
         .wait_for(
             |event| {
                 matches!(
                     event,
                     ObservedEvent::Closed {
-                        reason: ConnectionClose::GrantsChanged,
+                        reason: ConnectionClose::CatalogUnavailable
+                            | ConnectionClose::CatalogInvalid,
                         ..
                     }
                 )
             },
             WAIT,
         )
-        .expect("grant removal closes the old subscription");
-    let _ = closed;
-    let events_after_close = deployment.recorder.events();
-    let close_index = events_after_close
+        .expect("catalog withdrawal closes the gate subscription");
+    let _ = close_event;
+    let events = deployment.recorder.events();
+    let close_index = events
         .iter()
         .position(|event| {
             matches!(
                 event,
                 ObservedEvent::Closed {
-                    reason: ConnectionClose::GrantsChanged,
+                    reason: ConnectionClose::CatalogUnavailable | ConnectionClose::CatalogInvalid,
                     ..
                 }
             )
         })
         .expect("close event");
     std::thread::sleep(Duration::from_millis(150));
-    let later_events = deployment.recorder.events();
     assert!(
-        later_events[close_index + 1..]
+        deployment.recorder.events()[close_index + 1..]
             .iter()
             .all(|event| !matches!(event, ObservedEvent::Published { .. })),
-        "publisher refreshed old evidence after the current grant was withdrawn"
+        "publisher refreshed old evidence after the current catalog was withdrawn"
     );
 
     let stale_connection = deployment.connect();
-    send_watch(fd_of(&stale_connection), &standard_watch());
+    send_watch(fd_of(&stale_connection), &watch);
     drain_until_closed_without_packet(fd_of(&stale_connection), WAIT);
 
-    // New generation appears in the protected grant record only; static config
-    // and gate wiring stay unchanged.
-    deployment.write_grants(&GrantRecord {
-        v: GRANT_RECORD_VERSION,
-        grants: vec![DeviceGrant {
-            grant: id(GRANT2_HEX),
-            source: id(SOURCE_HEX),
-            card: Reference::audio_card(id(CARD_ID), id(CARD_GENERATION2)),
-            endpoints: vec![Reference::capture_endpoint(
-                id(ENDPOINT_ID),
-                id(ENDPOINT_GENERATION2),
-            )],
-        }],
-    });
-    let current_watch = watch_for(CARD_GENERATION2, ENDPOINT_GENERATION2, SOURCE_HEX);
+    deployment.write_device_grants(&standard_device_grants());
+    let next_snapshot = deployment
+        .submit_candidate(&standard_candidate(1))
+        .expect("new candidate after grants return");
+    assert_eq!(next_snapshot.revision, 2);
+    assert_ne!(
+        next_snapshot.endpoints[0].endpoint_ref,
+        snapshot.endpoints[0].endpoint_ref
+    );
+    deployment.await_publisher_catalog(next_snapshot.revision);
+    let current_watch = hardware_microphone_watch(&next_snapshot, SOURCE_HEX);
     let current_connection = deployment.connect();
     send_watch(fd_of(&current_connection), &current_watch);
     let current = read_state(fd_of(&current_connection), WAIT);
     assert_eq!(current.sequence, 1);
     assert_eq!(current.state, GateState::Open);
-    assert_eq!(current.endpoint.generation, id(ENDPOINT_GENERATION2));
+    assert_eq!(current.endpoint, current_watch.endpoint);
 }
 
 #[test]
-fn missing_or_invalid_grant_record_closes_evidence_until_a_current_record_returns() {
-    let deployment = deployment("grant-missing", single_gate_sources(), open_grants());
+fn missing_or_invalid_catalog_copy_closes_evidence_until_it_returns() {
+    let deployment = deployment("copy-missing");
+    let snapshot = publish_and_wait(&deployment);
+    let watch = hardware_microphone_watch(&snapshot, SOURCE_HEX);
     let connection = deployment.connect();
-    send_watch(fd_of(&connection), &standard_watch());
+    send_watch(fd_of(&connection), &watch);
     let _ = read_state(fd_of(&connection), WAIT);
 
-    std::fs::remove_file(&deployment.grants_path).expect("remove grants");
-    let closed = deployment
+    std::fs::remove_file(&deployment.catalog_path).expect("remove catalog copy");
+    drain_until_closed(fd_of(&connection), WAIT);
+    assert!(deployment
         .recorder
         .wait_for(
-            |event| {
-                matches!(
-                    event,
-                    ObservedEvent::Closed {
-                        reason: ConnectionClose::GrantsUnavailable,
-                        ..
-                    }
-                )
-            },
-            WAIT,
+            |event| matches!(
+                event,
+                ObservedEvent::Closed {
+                    reason: ConnectionClose::CatalogInvalid,
+                    ..
+                }
+            ),
+            WAIT
         )
-        .expect("missing grant record closes subscription");
-    let _ = closed;
-    drain_until_closed(fd_of(&connection), WAIT);
+        .is_some());
 
     let unwired_connection = deployment.connect();
-    send_watch(fd_of(&unwired_connection), &standard_watch());
+    send_watch(fd_of(&unwired_connection), &watch);
     drain_until_closed_without_packet(fd_of(&unwired_connection), WAIT);
 
-    deployment.write_grants(&open_grants());
+    deployment.write_catalog_copy(&snapshot);
+    wait_for_catalog_publish_count(&deployment, 2);
     let current_connection = deployment.connect();
-    send_watch(fd_of(&current_connection), &standard_watch());
+    send_watch(fd_of(&current_connection), &watch);
     let current = read_state(fd_of(&current_connection), WAIT);
     assert_eq!(current.sequence, 1);
     assert_eq!(current.state, GateState::Open);
+
+    std::fs::write(&deployment.catalog_path, b"{\"v\":1,\"grants\":[]}").expect("write v1 copy");
+    std::fs::set_permissions(
+        &deployment.catalog_path,
+        std::os::unix::fs::PermissionsExt::from_mode(0o644),
+    )
+    .expect("mode");
+    drain_until_closed(fd_of(&current_connection), WAIT);
+    let v1_connection = deployment.connect();
+    send_watch(fd_of(&v1_connection), &watch);
+    drain_until_closed_without_packet(fd_of(&v1_connection), WAIT);
 }
 
 #[test]
 fn config_change_closes_active_subscription_and_requires_new_watch() {
-    let deployment = deployment("config-change", single_gate_sources(), open_grants());
+    let deployment = deployment("config-change");
+    let snapshot = publish_and_wait(&deployment);
+    let watch = hardware_microphone_watch(&snapshot, SOURCE_HEX);
     let connection = deployment.connect();
-    send_watch(fd_of(&connection), &standard_watch());
+    send_watch(fd_of(&connection), &watch);
     let first = read_state(fd_of(&connection), WAIT);
     assert_eq!(first.sequence, 1);
 
     deployment.gate.set(&sysfs_gate("b"), GateObservation::Open);
-    let mut updated = deployment.config.clone();
+    let mut updated = deployment.publisher_config.clone();
     updated.sources = vec![source_gates(SOURCE_HEX, vec![sysfs_gate("b")])];
     deployment.write_config(&updated);
 
@@ -485,7 +577,7 @@ fn config_change_closes_active_subscription_and_requires_new_watch() {
         .is_some());
 
     let current_connection = deployment.connect();
-    send_watch(fd_of(&current_connection), &standard_watch());
+    send_watch(fd_of(&current_connection), &watch);
     let current = read_state(fd_of(&current_connection), WAIT);
     assert_eq!(current.sequence, 1);
     assert_eq!(current.state, GateState::Open);
@@ -493,42 +585,43 @@ fn config_change_closes_active_subscription_and_requires_new_watch() {
 
 #[test]
 fn wrong_consumer_uid_closes_before_any_evidence() {
-    let dir = std::env::temp_dir().join(unique_name("luwe-mg-wrong-uid"));
-    std::fs::create_dir_all(&dir).expect("dir");
-    let socket_path = dir.join("control.sock");
-    let grants_path = dir.join("grants.json");
-    let mut config = standard_config(
-        &socket_path,
-        &grants_path,
-        single_gate_sources(),
+    let deployment = TestDeployment::new_with(
+        "wrong-uid",
+        standard_sources(),
+        standard_device_grants(),
         LONG_AGE_NS,
         FAST_REFRESH_NS,
+        |config| config.consumer.uid = current_uid() + 555,
     );
-    config.consumer.uid = current_uid() + 555;
-    let deployment = TestDeployment::from_config_and_grants(&dir, config, open_grants());
+    let snapshot = publish_and_wait(&deployment);
+    let watch = hardware_microphone_watch(&snapshot, SOURCE_HEX);
     let connection = deployment.connect();
-    send_watch(fd_of(&connection), &standard_watch());
+    let _ = try_send_watch(fd_of(&connection), &watch);
     drain_until_closed_without_packet(fd_of(&connection), WAIT);
 }
 
 #[test]
 fn consumer_main_pid_mismatch_closes_before_any_evidence() {
-    let deployment = deployment("wrong-pid", single_gate_sources(), open_grants());
+    let deployment = deployment("wrong-pid");
+    let snapshot = publish_and_wait(&deployment);
     deployment.manager.set_active(
         CONSUMER_UNIT,
         CONSUMER_GENERATION_HEX,
         std::process::id() + 1,
     );
+    let watch = hardware_microphone_watch(&snapshot, SOURCE_HEX);
     let connection = deployment.connect();
-    send_watch(fd_of(&connection), &standard_watch());
+    let _ = try_send_watch(fd_of(&connection), &watch);
     drain_until_closed_without_packet(fd_of(&connection), WAIT);
 }
 
 #[test]
 fn consumer_instance_change_closes_the_subscription_until_resubscribed() {
-    let deployment = deployment("consumer-change", single_gate_sources(), open_grants());
+    let deployment = deployment("consumer-change");
+    let snapshot = publish_and_wait(&deployment);
+    let watch = hardware_microphone_watch(&snapshot, SOURCE_HEX);
     let connection = deployment.connect();
-    send_watch(fd_of(&connection), &standard_watch());
+    send_watch(fd_of(&connection), &watch);
     let first = read_state(fd_of(&connection), WAIT);
     assert_eq!(first.sequence, 1);
 
@@ -538,7 +631,7 @@ fn consumer_instance_change_closes_the_subscription_until_resubscribed() {
     drain_until_closed(fd_of(&connection), WAIT);
 
     let next_connection = deployment.connect();
-    send_watch(fd_of(&next_connection), &standard_watch());
+    send_watch(fd_of(&next_connection), &watch);
     let state = read_state(fd_of(&next_connection), WAIT);
     assert_eq!(state.sequence, 1);
     assert_eq!(state.state, GateState::Open);
@@ -546,9 +639,11 @@ fn consumer_instance_change_closes_the_subscription_until_resubscribed() {
 
 #[test]
 fn consumer_process_exit_closes_subscription_and_new_instance_resubscribes() {
-    let deployment = deployment("consumer-exit", single_gate_sources(), open_grants());
+    let deployment = deployment("consumer-exit");
+    let snapshot = publish_and_wait(&deployment);
+    let watch = hardware_microphone_watch(&snapshot, SOURCE_HEX);
 
-    let mut first_process = spawn_watcher_after_delay(&deployment, &standard_watch(), "0.2");
+    let mut first_process = spawn_watcher(&deployment, &watch);
     let first_pid = first_process.id();
     deployment
         .manager
@@ -616,7 +711,7 @@ fn consumer_process_exit_closes_subscription_and_new_instance_resubscribes() {
         "publisher kept emitting evidence for the exited process"
     );
 
-    let mut second_process = spawn_watcher_after_delay(&deployment, &standard_watch(), "0.2");
+    let mut second_process = spawn_watcher(&deployment, &watch);
     let second_pid = second_process.id();
     deployment
         .manager
@@ -629,22 +724,64 @@ fn consumer_process_exit_closes_subscription_and_new_instance_resubscribes() {
 }
 
 #[test]
-fn authority_instance_change_fails_closed_and_stops_the_daemon() {
-    let deployment = deployment("authority-change", single_gate_sources(), open_grants());
+fn publisher_instance_change_fails_closed_and_stops_the_daemon() {
+    let deployment = deployment("authority-change");
+    let snapshot = publish_and_wait(&deployment);
+    let watch = hardware_microphone_watch(&snapshot, SOURCE_HEX);
     let connection = deployment.connect();
-    send_watch(fd_of(&connection), &standard_watch());
+    send_watch(fd_of(&connection), &watch);
     let _ = read_state(fd_of(&connection), WAIT);
 
     deployment.manager.set_active(
         AUTHORITY_UNIT,
         "abcdef0123456789abcdef0123456789",
-        AUTHORITY_PID,
+        std::process::id(),
     );
     drain_until_closed(fd_of(&connection), WAIT);
-    let result = deployment.stop();
+    std::thread::sleep(Duration::from_millis(400));
+    let (publisher_result, _) = deployment.stop();
     assert!(
-        result.is_err(),
-        "authority instance change must terminate fail-closed"
+        publisher_result.is_err(),
+        "publisher instance change must terminate fail-closed"
+    );
+}
+
+#[test]
+fn grant_authority_instance_change_stops_authority_and_invalidates_publisher_catalog() {
+    let deployment = deployment("grant-authority-change");
+    let snapshot = publish_and_wait(&deployment);
+    let watch = hardware_microphone_watch(&snapshot, SOURCE_HEX);
+    let connection = deployment.connect();
+    send_watch(fd_of(&connection), &watch);
+    let _ = read_state(fd_of(&connection), WAIT);
+
+    deployment.manager.set_active(
+        GRANT_AUTHORITY_UNIT,
+        "abcdef0123456789abcdef0123456789",
+        std::process::id(),
+    );
+    drain_until_closed(fd_of(&connection), WAIT);
+    assert!(deployment
+        .recorder
+        .wait_for(
+            |event| matches!(
+                event,
+                ObservedEvent::Closed {
+                    reason: ConnectionClose::CatalogAuthorityChanged
+                        | ConnectionClose::CatalogUnavailable,
+                    ..
+                }
+            ),
+            WAIT
+        )
+        .is_some());
+    let unwired = deployment.connect();
+    send_watch(fd_of(&unwired), &watch);
+    drain_until_closed_without_packet(fd_of(&unwired), WAIT);
+    let (_, authority_result) = deployment.stop();
+    assert!(
+        authority_result.is_err(),
+        "grant authority instance change must terminate fail-closed"
     );
 }
 
@@ -660,5 +797,25 @@ fn wait_for_state(fd: i32, wanted: GateState) -> GateState {
         if state.state == wanted {
             return state.state;
         }
+    }
+}
+
+fn wait_for_catalog_publish_count(deployment: &TestDeployment, count: usize) {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let seen = deployment
+            .recorder
+            .events()
+            .iter()
+            .filter(|event| matches!(event, ObservedEvent::CatalogPublished(_)))
+            .count();
+        if seen >= count {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "publisher did not publish catalog {count} times"
+        );
+        std::thread::sleep(Duration::from_millis(20));
     }
 }

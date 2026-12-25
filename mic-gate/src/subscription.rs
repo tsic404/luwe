@@ -1,7 +1,7 @@
+use crate::catalog::CatalogSnapshot;
 use crate::clock::MonotonicClock;
 use crate::config::{DeploymentConfig, GateSpec};
 use crate::gate::{aggregate_gate_observations, PhysicalGate};
-use crate::grants::GrantRecord;
 use crate::ids::{OpaqueId, Reference};
 use crate::protocol::{GateState, ParsedWatch, StatePacket};
 
@@ -27,15 +27,24 @@ pub fn observe_gates(
     })
 }
 
-/// A watch resolves only when a current device grant proves this exact card,
-/// endpoint generation and source, and the protected static wiring defines the
-/// physical gates for that source.
+/// A watch resolves only when the current v2 catalog proves this exact card,
+/// hardware microphone endpoint, source and card graph key, and the protected
+/// static wiring defines the physical gates for that source.
 pub fn resolve_endpoint_gates(
     config: &DeploymentConfig,
-    grants: &GrantRecord,
+    catalog: &CatalogSnapshot,
     watch: &ParsedWatch,
 ) -> Option<Vec<GateSpec>> {
-    if !grants.matches_watch(watch) {
+    let entry = catalog.hardware_microphone_for(&watch.endpoint)?;
+    if entry.card_ref.as_ref() != Some(&watch.card) {
+        return None;
+    }
+    let source = entry.source.as_ref()?;
+    if *source != watch.source {
+        return None;
+    }
+    let card = catalog.card_for(&watch.card)?;
+    if entry.graph_card.as_ref() != Some(&card.graph_card) {
         return None;
     }
     config
@@ -188,8 +197,9 @@ fn validate_observation(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::catalog::{CardEntry, EndpointEntry, EndpointKind, GraphKey};
     use crate::config::{sample_config_json, SourceGates};
-    use crate::grants::{DeviceGrant, GRANT_RECORD_VERSION};
+    use crate::strict_json::Nullable;
 
     const CARD_ID: &str = "0102030405060708090a0b0c0d0e0f10";
     const CARD_GENERATION: &str = "2122232425262728292a2b2c2d2e2f30";
@@ -228,49 +238,82 @@ mod tests {
         }
     }
 
+    fn catalog() -> CatalogSnapshot {
+        CatalogSnapshot {
+            group_generation: id("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+            graph_revision: 1,
+            revision: 1,
+            cards: vec![CardEntry {
+                card_ref: Reference::audio_card(id(CARD_ID), id(CARD_GENERATION)),
+                graph_card: GraphKey {
+                    group_generation: id("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+                    instance: id("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"),
+                },
+                grant: id("ffeeddccbbaa99887766554433221100"),
+            }],
+            endpoints: vec![EndpointEntry {
+                endpoint_ref: Reference::capture_endpoint(id(ENDPOINT_ID), id(ENDPOINT_GENERATION)),
+                graph_endpoint: GraphKey {
+                    group_generation: id("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+                    instance: id("cccccccccccccccccccccccccccccccc"),
+                },
+                kind: EndpointKind::HardwareMicrophone,
+                card_ref: Nullable(Some(Reference::audio_card(
+                    id(CARD_ID),
+                    id(CARD_GENERATION),
+                ))),
+                graph_card: Nullable(Some(GraphKey {
+                    group_generation: id("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+                    instance: id("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"),
+                })),
+                source: Nullable(Some(id(SOURCE))),
+                upstream_microphones: Vec::new(),
+            }],
+        }
+    }
+
     #[test]
-    fn resolving_requires_current_grant_wiring_and_exact_target() {
+    fn resolving_requires_current_catalog_microphone_and_exact_target() {
         let mut config =
             DeploymentConfig::from_json(sample_config_json().as_bytes()).expect("config");
         config.sources = vec![SourceGates {
             source: id(SOURCE),
             gates: vec![GateSpec::None],
         }];
-        let grants = GrantRecord {
-            v: GRANT_RECORD_VERSION,
-            grants: vec![DeviceGrant {
-                grant: id("ffeeddccbbaa99887766554433221100"),
-                source: id(SOURCE),
-                card: Reference::audio_card(id(CARD_ID), id(CARD_GENERATION)),
-                endpoints: vec![Reference::capture_endpoint(
-                    id(ENDPOINT_ID),
-                    id(ENDPOINT_GENERATION),
-                )],
-            }],
-        };
+        let catalog = catalog();
         assert_eq!(
-            resolve_endpoint_gates(&config, &grants, &watch()),
+            resolve_endpoint_gates(&config, &catalog, &watch()),
             Some(vec![GateSpec::None])
         );
 
         let mut wrong_generation = watch();
         wrong_generation.endpoint.generation = id("3132333435363738393a3b3c3d3e3f41");
-        assert!(resolve_endpoint_gates(&config, &grants, &wrong_generation).is_none());
+        assert!(resolve_endpoint_gates(&config, &catalog, &wrong_generation).is_none());
 
         let mut wrong_source = watch();
         wrong_source.source = id("11112233445566778899aabbccddeeff");
-        assert!(resolve_endpoint_gates(&config, &grants, &wrong_source).is_none());
+        assert!(resolve_endpoint_gates(&config, &catalog, &wrong_source).is_none());
 
         let mut unknown_card = watch();
         unknown_card.card =
             Reference::audio_card(id("5152535455565758595a5b5c5d5e5f60"), id(CARD_GENERATION));
-        assert!(resolve_endpoint_gates(&config, &grants, &unknown_card).is_none());
+        assert!(resolve_endpoint_gates(&config, &catalog, &unknown_card).is_none());
 
-        let empty_grants = GrantRecord {
-            v: GRANT_RECORD_VERSION,
-            grants: vec![],
+        let empty_catalog = CatalogSnapshot {
+            group_generation: id("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+            graph_revision: 1,
+            revision: 1,
+            cards: Vec::new(),
+            endpoints: Vec::new(),
         };
-        assert!(resolve_endpoint_gates(&config, &empty_grants, &watch()).is_none());
+        assert!(resolve_endpoint_gates(&config, &empty_catalog, &watch()).is_none());
+
+        let mut software = catalog.clone();
+        software.endpoints[0].kind = EndpointKind::Software;
+        software.endpoints[0].card_ref = Nullable(None);
+        software.endpoints[0].graph_card = Nullable(None);
+        software.endpoints[0].source = Nullable(None);
+        assert!(resolve_endpoint_gates(&config, &software, &watch()).is_none());
     }
 
     #[test]

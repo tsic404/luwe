@@ -285,6 +285,95 @@ pub fn connect_seqpacket(path: &Path) -> io::Result<OwnedFd> {
     Ok(owned)
 }
 
+pub fn enable_passcred(fd: RawFd) -> io::Result<()> {
+    let passcred: libc::c_int = 1;
+    let result = unsafe {
+        libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_PASSCRED,
+            &passcred as *const libc::c_int as *const libc::c_void,
+            size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    };
+    if result != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+pub fn peer_credentials(fd: RawFd) -> io::Result<PeerCredentials> {
+    let mut credentials: libc::ucred = unsafe { zeroed() };
+    let mut credentials_length = size_of::<libc::ucred>() as libc::socklen_t;
+    let result = unsafe {
+        libc::getsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            &mut credentials as *mut libc::ucred as *mut libc::c_void,
+            &mut credentials_length,
+        )
+    };
+    if result != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(PeerCredentials {
+        pid: credentials.pid.max(0) as u32,
+        uid: credentials.uid,
+        gid: credentials.gid,
+    })
+}
+
+/// Client-side verification of a protected SOCK_SEQPACKET endpoint: the path
+/// is the socket owned by the configured authority uid and group with mode
+/// 0660, inside a 0710 directory owned by the same identity.
+pub fn verify_protected_socket(
+    path: &Path,
+    expected_owner_uid: u32,
+    group: &str,
+) -> io::Result<()> {
+    let group_id = lookup_group_id(group)?;
+    let metadata = std::fs::symlink_metadata(path)?;
+    if !metadata.file_type().is_socket() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "protected endpoint is not a socket",
+        ));
+    }
+    if metadata.uid() != expected_owner_uid {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "protected socket owner does not match the configured authority",
+        ));
+    }
+    if metadata.gid() != group_id || metadata.mode() & 0o7777 != SOCKET_FILE_MODE {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "protected socket group or mode does not match 0660",
+        ));
+    }
+    let parent = path
+        .parent()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "socket path has no parent"))?;
+    let parent_metadata = std::fs::symlink_metadata(parent)?;
+    if !parent_metadata.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "protected socket parent is not a directory",
+        ));
+    }
+    if parent_metadata.uid() != expected_owner_uid
+        || parent_metadata.gid() != group_id
+        || parent_metadata.mode() & 0o7777 != SOCKET_DIRECTORY_MODE
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "protected socket directory owner, group or 0710 mode does not match",
+        ));
+    }
+    Ok(())
+}
+
 pub fn accept_peer(listener: &OwnedFd) -> io::Result<(OwnedFd, PeerCredentials)> {
     let mut address: libc::sockaddr_un = unsafe { zeroed() };
     let mut length = size_of::<libc::sockaddr_un>() as libc::socklen_t;
@@ -301,25 +390,7 @@ pub fn accept_peer(listener: &OwnedFd) -> io::Result<(OwnedFd, PeerCredentials)>
     }
     let owned = unsafe { OwnedFd::from_raw_fd(raw_fd) };
     set_send_timeout(owned.as_raw_fd(), Duration::from_millis(SEND_TIMEOUT_MS))?;
-    let mut credentials: libc::ucred = unsafe { zeroed() };
-    let mut credentials_length = size_of::<libc::ucred>() as libc::socklen_t;
-    let result = unsafe {
-        libc::getsockopt(
-            owned.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_PEERCRED,
-            &mut credentials as *mut libc::ucred as *mut libc::c_void,
-            &mut credentials_length,
-        )
-    };
-    if result != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let peer = PeerCredentials {
-        pid: credentials.pid.max(0) as u32,
-        uid: credentials.uid,
-        gid: credentials.gid,
-    };
+    let peer = peer_credentials(owned.as_raw_fd())?;
     Ok((owned, peer))
 }
 
@@ -347,7 +418,11 @@ fn set_send_timeout(fd: RawFd, timeout: Duration) -> io::Result<()> {
 struct ControlBuffer([u8; CONTROL_BUFFER_BYTES]);
 
 pub fn recv_packet(fd: RawFd) -> io::Result<RecvOutcome> {
-    let mut payload = vec![0u8; MAX_PACKET_BYTES + 1];
+    recv_packet_with_limit(fd, MAX_PACKET_BYTES)
+}
+
+pub fn recv_packet_with_limit(fd: RawFd, max_bytes: usize) -> io::Result<RecvOutcome> {
+    let mut payload = vec![0u8; max_bytes + 1];
     let mut iovec = libc::iovec {
         iov_base: payload.as_mut_ptr() as *mut libc::c_void,
         iov_len: payload.len(),
@@ -366,7 +441,7 @@ pub fn recv_packet(fd: RawFd) -> io::Result<RecvOutcome> {
             return Ok(RecvOutcome::WouldBlock);
         }
         if error.kind() == io::ErrorKind::Interrupted {
-            return recv_packet(fd);
+            return recv_packet_with_limit(fd, max_bytes);
         }
         return Err(error);
     }
@@ -380,7 +455,7 @@ pub fn recv_packet(fd: RawFd) -> io::Result<RecvOutcome> {
     if header.msg_flags & (libc::MSG_TRUNC | libc::MSG_CTRUNC) != 0 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "packet exceeded the v1 size or control message limit",
+            "packet exceeded the size or control message limit",
         ));
     }
     payload.truncate(received as usize);

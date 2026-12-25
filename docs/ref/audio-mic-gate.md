@@ -1,5 +1,14 @@
 # Physical microphone gate delivery (v1)
 
+> **v1 boundary notice.** The `watch`/`state` wire format on the gate socket
+> remains v1 and is unchanged. The v1 grant record (`grants.json`) described
+> in this historical document is not positive proof under C-R4-P-M and is not
+> accepted by the current publisher. Current deployments use the v2 grant
+> catalog and exchange protocol in
+> [`audio-grant-catalog.md`](audio-grant-catalog.md); `card`, `endpoint` and
+> `source` now come from authority-issued v2 References, and a v1 catalog is
+> never used as a fallback.
+
 This is the contract between the release-side physical microphone gate
 publisher (`luwe-audio-mic-gate`, shipped from this repository) and its only
 consumer, `luwe-audiod`. The publisher owns the physical gate fact for the
@@ -128,11 +137,11 @@ accepted as `sysfs` gate paths (`sound/` trees are rejected). Duplicate gates,
 gates with equal `open`/`blocked` tokens, or a source without a gate are
 invalid.
 
-`packaging/examples/audio-mic-gate.json` and
-`packaging/examples/audio-mic-gate-grants.json` are schema-valid templates;
-replace the placeholder references and mapping with the current deployment
-grant, or keep `gates: [{"kind":"none"}]` or empty sources/grants when no
-readable gate exists.
+`packaging/examples/audio-mic-gate.json` is the current publisher deployment
+template and `packaging/examples/audio-grant-catalog.json` is the v2 catalog
+example. The old `grants.json` v1 example is removed and rejected; keep
+`gates: [{"kind":"none"}]` or empty sources/catalog when no readable gate
+exists.
 
 ## References
 

@@ -1,8 +1,8 @@
-use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde::Serialize;
 use serde_json::{Map, Value};
 
 use crate::ids::{OpaqueId, Reference, AUDIO_CARD_KIND, CAPTURE_ENDPOINT_KIND};
+use crate::strict_json::{parse_unique_value, StrictJsonError};
 
 pub const PROTOCOL_VERSION: u64 = 1;
 pub const MAX_PACKET_BYTES: usize = 64 * 1024;
@@ -253,86 +253,10 @@ fn strict_object<'a>(
 }
 
 fn parse_strict_json(text: &str) -> Result<Value, ProtocolError> {
-    serde_json::from_str::<UniqueValue>(text)
-        .map(|unique| unique.0)
-        .map_err(|_| ProtocolError::MalformedJson)
-}
-
-/// `serde_json::Value` silently keeps the last duplicate object key. The v1
-/// schemas are closed, so duplicate keys are rejected as malformed.
-struct UniqueValue(Value);
-
-impl<'de> Deserialize<'de> for UniqueValue {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct UniqueVisitor;
-
-        impl<'de> Visitor<'de> for UniqueVisitor {
-            type Value = UniqueValue;
-
-            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                formatter.write_str("a JSON value without duplicate object keys")
-            }
-
-            fn visit_bool<E>(self, value: bool) -> Result<Self::Value, E> {
-                Ok(UniqueValue(Value::Bool(value)))
-            }
-
-            fn visit_i64<E>(self, value: i64) -> Result<Self::Value, E> {
-                Ok(UniqueValue(Value::Number(value.into())))
-            }
-
-            fn visit_u64<E>(self, value: u64) -> Result<Self::Value, E> {
-                Ok(UniqueValue(Value::Number(value.into())))
-            }
-
-            fn visit_f64<E: de::Error>(self, value: f64) -> Result<Self::Value, E> {
-                serde_json::Number::from_f64(value)
-                    .map(|number| UniqueValue(Value::Number(number)))
-                    .ok_or_else(|| E::custom("non-finite number"))
-            }
-
-            fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
-                Ok(UniqueValue(Value::String(value.to_string())))
-            }
-
-            fn visit_string<E>(self, value: String) -> Result<Self::Value, E> {
-                Ok(UniqueValue(Value::String(value)))
-            }
-
-            fn visit_unit<E>(self) -> Result<Self::Value, E> {
-                Ok(UniqueValue(Value::Null))
-            }
-
-            fn visit_none<E>(self) -> Result<Self::Value, E> {
-                Ok(UniqueValue(Value::Null))
-            }
-
-            fn visit_seq<A: SeqAccess<'de>>(
-                self,
-                mut sequence: A,
-            ) -> Result<Self::Value, A::Error> {
-                let mut values = Vec::new();
-                while let Some(element) = sequence.next_element::<UniqueValue>()? {
-                    values.push(element.0);
-                }
-                Ok(UniqueValue(Value::Array(values)))
-            }
-
-            fn visit_map<A: MapAccess<'de>>(self, mut access: A) -> Result<Self::Value, A::Error> {
-                let mut object = Map::new();
-                while let Some(key) = access.next_key::<String>()? {
-                    if object.contains_key(&key) {
-                        return Err(de::Error::custom("duplicate object key"));
-                    }
-                    let value = access.next_value::<UniqueValue>()?;
-                    object.insert(key, value.0);
-                }
-                Ok(UniqueValue(Value::Object(object)))
-            }
-        }
-
-        deserializer.deserialize_any(UniqueVisitor)
-    }
+    parse_unique_value(text.as_bytes()).map_err(|error| match error {
+        StrictJsonError::NotUtf8 => ProtocolError::NotUtf8,
+        StrictJsonError::Malformed => ProtocolError::MalformedJson,
+    })
 }
 
 fn parse_reference(value: &Value, expected_kind: &str) -> Result<Reference, ProtocolError> {
