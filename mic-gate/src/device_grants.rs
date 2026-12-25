@@ -1,13 +1,18 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::config::{read_protected_bytes, ConfigError};
+use crate::config::{
+    open_verified_parent_with_policy, read_protected_bytes, remove_protected_file,
+    write_protected_file, AncestorOwnerPolicy, ConfigError,
+};
 use crate::ids::OpaqueId;
-use crate::strict_json::{parse_unique_value, Nullable};
+use crate::strict_json::{has_object_record_shape, parse_unique_value, Nullable};
 
 pub const DEVICE_GRANT_RECORD_VERSION: u64 = 1;
+pub const DEVICE_GRANTS_FILE_MODE: u32 = 0o644;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -45,6 +50,18 @@ impl DeviceGrantRecord {
     pub fn from_json(bytes: &[u8]) -> Result<Self, ConfigError> {
         let value = parse_unique_value(bytes)
             .map_err(|error| ConfigError::Json(error.message().to_string()))?;
+        if !has_object_record_shape(&value, &["grants"])
+            || !value["grants"].as_array().is_some_and(|grants| {
+                grants
+                    .iter()
+                    .all(|grant| has_object_record_shape(grant, &["inputs"]))
+            })
+        {
+            return Err(ConfigError::Json(
+                "device grant record must be a JSON object with object grant and input entries"
+                    .into(),
+            ));
+        }
         let record: Self =
             serde_json::from_value(value).map_err(|error| ConfigError::Json(error.to_string()))?;
         record.validate()?;
@@ -140,6 +157,72 @@ pub fn load_protected_device_grants(
 ) -> Result<DeviceGrantRecord, ConfigError> {
     let bytes = read_protected_bytes(path, expected_owner_uid)?;
     DeviceGrantRecord::from_json(&bytes)
+}
+
+/// Holds a shared (reader/commit) or exclusive (writer) advisory lock on the
+/// verified protected parent directory of `device_grants_path`. The M-R1
+/// device policy takes the exclusive lock for every replacement or removal;
+/// the grant authority holds the shared lock across its registration-point
+/// readback, catalog write, commit and reply so a legal grant withdrawal
+/// cannot interleave between the final readback and the committed snapshot.
+pub struct DeviceGrantsLock {
+    _directory: OwnedFd,
+}
+
+pub fn lock_protected_device_grants(
+    path: &Path,
+    expected_owner_uid: u32,
+    exclusive: bool,
+) -> Result<DeviceGrantsLock, ConfigError> {
+    let (directory, _) = open_verified_parent_with_policy(
+        path,
+        expected_owner_uid,
+        AncestorOwnerPolicy::Production,
+    )?;
+    let operation = if exclusive {
+        libc::LOCK_EX
+    } else {
+        libc::LOCK_SH
+    };
+    loop {
+        if unsafe { libc::flock(directory.as_raw_fd(), operation) } == 0 {
+            return Ok(DeviceGrantsLock {
+                _directory: directory,
+            });
+        }
+        let error = std::io::Error::last_os_error();
+        if error.kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        }
+        return Err(ConfigError::Io(error.to_string()));
+    }
+}
+
+/// Atomically replace the protected current device grant record. Only the
+/// M-R1 managed device policy calls this production entry; taking the
+/// exclusive directory lock orders that replacement with the authority's
+/// registration commit.
+pub fn write_protected_device_grants(
+    path: &Path,
+    expected_owner_uid: u32,
+    record: &DeviceGrantRecord,
+) -> Result<(), ConfigError> {
+    record.validate()?;
+    let mut payload =
+        serde_json::to_vec_pretty(record).map_err(|error| ConfigError::Json(error.to_string()))?;
+    payload.push(b'\n');
+    let _lock = lock_protected_device_grants(path, expected_owner_uid, true)?;
+    write_protected_file(path, expected_owner_uid, DEVICE_GRANTS_FILE_MODE, &payload)
+}
+
+/// Remove the protected current device grant record under the exclusive
+/// directory lock so a withdrawal is ordered after a reader's shared commit.
+pub fn remove_protected_device_grants(
+    path: &Path,
+    expected_owner_uid: u32,
+) -> Result<(), ConfigError> {
+    let _lock = lock_protected_device_grants(path, expected_owner_uid, true)?;
+    remove_protected_file(path, expected_owner_uid)
 }
 
 pub trait DeviceGrantSource: Send {

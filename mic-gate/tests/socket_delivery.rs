@@ -11,6 +11,7 @@ use luwe_audio_mic_gate::config::{GateSpec, SourceGates};
 use luwe_audio_mic_gate::device_grants::{
     DeviceGrant, DeviceGrantRecord, DeviceInput, InputCapability,
 };
+use luwe_audio_mic_gate::exchange::ErrorCode;
 use luwe_audio_mic_gate::gate::GateObservation;
 use luwe_audio_mic_gate::ids::{OpaqueId, Reference};
 use luwe_audio_mic_gate::protocol::{encode_watch, GateState, ParsedWatch};
@@ -479,9 +480,19 @@ fn device_grant_revocation_stops_old_evidence_and_requires_a_new_candidate() {
     drain_until_closed_without_packet(fd_of(&stale_connection), WAIT);
 
     deployment.write_device_grants(&standard_device_grants());
+    assert_eq!(
+        deployment
+            .submit_candidate(&standard_candidate(1))
+            .expect_err("withdrawn graph revision cannot re-register at the same revision")
+            .code,
+        ErrorCode::Conflict
+    );
+    let mut renewed = standard_candidate(2);
+    renewed.software_endpoints[0].endpoint_ref.generation = id("8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a");
+    renewed.software_endpoints[1].endpoint_ref.generation = id("8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b");
     let next_snapshot = deployment
-        .submit_candidate(&standard_candidate(1))
-        .expect("new candidate after grants return");
+        .submit_candidate(&renewed)
+        .expect("new candidate at a higher revision after grants return");
     assert_eq!(next_snapshot.revision, 2);
     assert_ne!(
         next_snapshot.endpoints[0].endpoint_ref,

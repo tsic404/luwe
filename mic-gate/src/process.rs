@@ -25,6 +25,15 @@ pub fn bind_process(pid: u32) -> io::Result<ProcessBinding> {
     Ok(ProcessBinding { pid, pidfd })
 }
 
+/// Read the parent PID from `/proc/<pid>/stat` for a direct child of a trusted
+/// service unit. The process must still be alive and bound separately.
+pub fn process_parent_pid(pid: u32) -> Option<u32> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let after_comm = stat.rfind(')')?;
+    let rest = stat.get(after_comm + 2..)?;
+    rest.split_whitespace().nth(1)?.parse::<u32>().ok()
+}
+
 impl ProcessBinding {
     pub fn pid(&self) -> u32 {
         self.pid
@@ -79,5 +88,20 @@ mod tests {
     fn binding_rejects_zero_and_nonexistent_pid() {
         assert!(bind_process(0).is_err());
         assert!(bind_process(u32::MAX).is_err());
+    }
+
+    #[test]
+    fn process_parent_pid_reports_the_direct_parent() {
+        let mut child = Command::new("sleep")
+            .arg("30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn sleep");
+        assert_eq!(process_parent_pid(child.id()), Some(std::process::id()));
+        child.kill().expect("kill child");
+        child.wait().expect("wait child");
+        assert_eq!(process_parent_pid(child.id()), None);
     }
 }

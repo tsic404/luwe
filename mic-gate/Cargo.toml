@@ -21,6 +21,18 @@ path = "src/bin/mic_gate_watch.rs"
 name = "luwe-audio-grant-authority"
 path = "src/bin/grant_authority.rs"
 
+[[bin]]
+name = "luwe-audio-graph-registrar"
+path = "src/bin/graph_registrar.rs"
+
+[[bin]]
+name = "luwe-audio-graph-producer"
+path = "src/bin/graph_producer.rs"
+
+[[bin]]
+name = "luwe-audio-graph-change"
+path = "src/bin/graph_change.rs"
+
 [dependencies]
 libc = "0.2"
 serde = { version = "1", features = ["derive"] }

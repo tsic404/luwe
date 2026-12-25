@@ -1,17 +1,23 @@
 use crate::catalog::CatalogSnapshot;
 use crate::clock::MonotonicClock;
 use crate::config::{AuthorityConfigSource, AuthorityDeploymentConfig, ConfigError};
-use crate::device_grants::{DeviceGrantRecord, DeviceGrantSource, ProtectedFileDeviceGrants};
+use crate::device_grants::{
+    lock_protected_device_grants, DeviceGrantRecord, DeviceGrantSource, ProtectedFileDeviceGrants,
+};
 use crate::exchange::{
     encode_error, encode_snapshot, parse_client_message, ClientMessage, ErrorCode, ErrorMessage,
     SnapshotMessage, MAX_EXCHANGE_PACKET_BYTES,
 };
 use crate::grants::{remove_protected_catalog, write_protected_catalog};
+use crate::graph_bindings::{
+    lock_protected_graph_bindings, GraphBindingRecord, GraphBindingSource,
+    ProtectedFileGraphBindings,
+};
 use crate::ids::{IdGenerator, OpaqueId};
 use crate::instance::{InstanceError, SystemManager};
 use crate::notify::PathNotify;
 use crate::process::{bind_process, ProcessBinding};
-use crate::registry::{AuthorityRegistry, RegistrationError, SubmissionPlan};
+use crate::registry::{AuthorityRegistry, BindingInvalidation, RegistrationError, SubmissionPlan};
 use crate::socket::{
     accept_peer, bind_seqpacket_listener, message_subject_matches, poll_fds,
     recv_packet_with_limit, send_packet, PeerCredentials, RecvOutcome,
@@ -45,6 +51,10 @@ pub enum AuthorityClose {
     CouldNotBindProcess,
     DeviceGrantsChanged,
     DeviceGrantsUnavailable,
+    GraphBindingsUnavailable,
+    GraphBindingsChanged,
+    RegistrarInstanceChanged,
+    RegistrationInputsChanged,
     ConfigChanged,
     ConfigInvalid,
     AuthorityInstanceChanged,
@@ -66,6 +76,10 @@ impl AuthorityClose {
             AuthorityClose::CouldNotBindProcess => "could_not_bind_process",
             AuthorityClose::DeviceGrantsChanged => "device_grants_changed",
             AuthorityClose::DeviceGrantsUnavailable => "device_grants_unavailable",
+            AuthorityClose::GraphBindingsUnavailable => "graph_bindings_unavailable",
+            AuthorityClose::GraphBindingsChanged => "graph_bindings_changed",
+            AuthorityClose::RegistrarInstanceChanged => "registrar_instance_changed",
+            AuthorityClose::RegistrationInputsChanged => "registration_inputs_changed",
             AuthorityClose::ConfigChanged => "config_changed",
             AuthorityClose::ConfigInvalid => "config_invalid",
             AuthorityClose::AuthorityInstanceChanged => "authority_instance_changed",
@@ -80,6 +94,10 @@ pub trait AuthorityObserver: Send + Sync {
     fn catalog_withdrawn(&self, _reason: AuthorityClose) {}
     fn candidate_rejected(&self, _id: OpaqueId, _code: ErrorCode) {}
     fn connection_closed(&self, _peer: PeerCredentials, _reason: AuthorityClose) {}
+    fn graph_bindings_loaded(&self, _record: &GraphBindingRecord) {}
+    fn graph_bindings_rejected(&self) {}
+    fn registration_point_reached(&self) {}
+    fn registration_commit_reached(&self) {}
 }
 
 pub struct AuthorityDeps {
@@ -137,6 +155,18 @@ enum Role {
     Publisher,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NotifyKind {
+    Config,
+    DeviceGrants,
+    GraphBindings,
+}
+
+enum GraphBindingsError {
+    Unavailable(ConfigError),
+    Unproven(ConfigError),
+}
+
 struct AuthorityConnection {
     socket: OwnedFd,
     peer: PeerCredentials,
@@ -155,15 +185,21 @@ pub struct AuthorityServer {
     config: AuthorityDeploymentConfig,
     is_config_valid: bool,
     generation: OpaqueId,
+    registrar_generation: Option<OpaqueId>,
     device_grants: Option<DeviceGrantRecord>,
     device_grants_source: ProtectedFileDeviceGrants,
     is_device_grants_valid: bool,
+    graph_bindings: Option<GraphBindingRecord>,
+    graph_bindings_source: ProtectedFileGraphBindings,
+    is_graph_bindings_valid: bool,
+    graph_bindings_unproven: bool,
     registry: AuthorityRegistry,
     connections: Vec<AuthorityConnection>,
     last_config_check_ns: u64,
     last_instance_check_ns: u64,
     config_notify: Option<PathNotify>,
     device_grants_notify: Option<PathNotify>,
+    graph_bindings_notify: Option<PathNotify>,
 }
 
 impl AuthorityServer {
@@ -194,6 +230,11 @@ impl AuthorityServer {
         let config_notify = watch_path.and_then(|path| PathNotify::for_path(&path));
         let device_grants_notify =
             PathNotify::for_path(std::path::Path::new(&config.device_grants_path));
+        let graph_bindings_notify =
+            PathNotify::for_path(std::path::Path::new(&config.graph_bindings_path));
+        let registrar_generation =
+            active_unit_instance(deps.manager.as_ref(), &config.registrar.unit)
+                .map(|(generation, _)| generation);
         let mut device_grants_source =
             ProtectedFileDeviceGrants::new(&config.device_grants_path, deps.protected_owner_uid);
         let (device_grants, is_device_grants_valid) = match device_grants_source.load() {
@@ -204,23 +245,33 @@ impl AuthorityServer {
             }
         };
         let registry = AuthorityRegistry::new(Arc::clone(&deps.id_generator));
-        Ok(Self {
+        let graph_bindings_source =
+            ProtectedFileGraphBindings::new(&config.graph_bindings_path, config.registrar.uid);
+        let mut server = Self {
             deps,
             identity,
             listener,
             config,
             is_config_valid: true,
             generation,
+            registrar_generation,
             device_grants,
             device_grants_source,
             is_device_grants_valid,
+            graph_bindings: None,
+            graph_bindings_source,
+            is_graph_bindings_valid: false,
+            graph_bindings_unproven: false,
             registry,
             connections: Vec::new(),
             last_config_check_ns: 0,
             last_instance_check_ns: 0,
             config_notify,
             device_grants_notify,
-        })
+            graph_bindings_notify,
+        };
+        server.reload_graph_bindings();
+        Ok(server)
     }
 
     pub fn run(self) -> Result<(), AuthorityServerError> {
@@ -230,6 +281,7 @@ impl AuthorityServer {
     pub fn run_until(mut self, shutdown: Arc<AtomicBool>) -> Result<(), AuthorityServerError> {
         loop {
             if shutdown.load(Ordering::Relaxed) {
+                self.tick_instances()?;
                 return Ok(());
             }
             let now = self.deps.clock.now_ns();
@@ -262,7 +314,7 @@ impl AuthorityServer {
                     events: libc::POLLIN,
                     revents: 0,
                 });
-                notify_indices.push((poll_entries.len() - 1, true));
+                notify_indices.push((poll_entries.len() - 1, NotifyKind::Config));
             }
             if let Some(notify) = &self.device_grants_notify {
                 poll_entries.push(libc::pollfd {
@@ -270,7 +322,15 @@ impl AuthorityServer {
                     events: libc::POLLIN,
                     revents: 0,
                 });
-                notify_indices.push((poll_entries.len() - 1, false));
+                notify_indices.push((poll_entries.len() - 1, NotifyKind::DeviceGrants));
+            }
+            if let Some(notify) = &self.graph_bindings_notify {
+                poll_entries.push(libc::pollfd {
+                    fd: notify.raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                });
+                notify_indices.push((poll_entries.len() - 1, NotifyKind::GraphBindings));
             }
             let connection_start = poll_entries.len();
             for connection in &self.connections {
@@ -293,18 +353,27 @@ impl AuthorityServer {
             if ready == 0 {
                 continue;
             }
-            for (index, is_config) in notify_indices {
+            for (index, kind) in notify_indices {
                 if poll_entries[index].revents & libc::POLLIN != 0 {
-                    if is_config {
-                        if let Some(notify) = &self.config_notify {
-                            notify.drain();
+                    match kind {
+                        NotifyKind::Config => {
+                            if let Some(notify) = &self.config_notify {
+                                notify.drain();
+                            }
+                            self.check_config()?;
                         }
-                        self.check_config()?;
-                    } else {
-                        if let Some(notify) = &self.device_grants_notify {
-                            notify.drain();
+                        NotifyKind::DeviceGrants => {
+                            if let Some(notify) = &self.device_grants_notify {
+                                notify.drain();
+                            }
+                            self.reload_device_grants();
                         }
-                        self.reload_device_grants();
+                        NotifyKind::GraphBindings => {
+                            if let Some(notify) = &self.graph_bindings_notify {
+                                notify.drain();
+                            }
+                            self.reload_graph_bindings();
+                        }
                     }
                 }
             }
@@ -379,6 +448,17 @@ impl AuthorityServer {
         let audiod = active_unit_instance(self.deps.manager.as_ref(), &self.config.audiod.unit);
         let publisher =
             active_unit_instance(self.deps.manager.as_ref(), &self.config.publisher.unit);
+        let registrar =
+            active_unit_instance(self.deps.manager.as_ref(), &self.config.registrar.unit)
+                .map(|(generation, _)| generation);
+        if self.registrar_generation != registrar {
+            self.registrar_generation = registrar;
+            self.graph_bindings = None;
+            self.is_graph_bindings_valid = false;
+            self.graph_bindings_unproven = false;
+            self.withdraw_catalog(AuthorityClose::RegistrarInstanceChanged);
+            self.reload_graph_bindings();
+        }
         let audiod_uid = self.config.audiod.uid;
         let publisher_uid = self.config.publisher.uid;
         let mut retained = Vec::new();
@@ -441,6 +521,135 @@ impl AuthorityServer {
                 }
             }
         }
+        self.reload_graph_bindings();
+    }
+
+    fn load_graph_bindings_checked(&mut self) -> Result<GraphBindingRecord, GraphBindingsError> {
+        let record = self
+            .graph_bindings_source
+            .load()
+            .map_err(GraphBindingsError::Unavailable)?;
+        let registrar = self.registrar_generation.ok_or_else(|| {
+            GraphBindingsError::Unavailable(ConfigError::Invalid {
+                field: "registrar.unit",
+                reason: "registrar unit is not the current active instance".into(),
+            })
+        })?;
+        if record.registrar_generation != registrar {
+            return Err(GraphBindingsError::Unavailable(ConfigError::Invalid {
+                field: "registrar_generation",
+                reason: "graph bindings registrar generation is not the current registrar instance"
+                    .into(),
+            }));
+        }
+        let Some(device_grants) = self.device_grants.as_ref() else {
+            return Err(GraphBindingsError::Unavailable(ConfigError::Invalid {
+                field: "device_grants_path",
+                reason: "managed device grants are unavailable".into(),
+            }));
+        };
+        if !self.is_device_grants_valid {
+            return Err(GraphBindingsError::Unavailable(ConfigError::Invalid {
+                field: "device_grants_path",
+                reason: "managed device grants are unavailable".into(),
+            }));
+        }
+        record
+            .verify_against_device_grants(device_grants)
+            .map_err(GraphBindingsError::Unproven)?;
+        Ok(record)
+    }
+
+    fn reload_graph_bindings(&mut self) {
+        let was_valid = self.is_graph_bindings_valid;
+        let was_unproven = self.graph_bindings_unproven;
+        match self.load_graph_bindings_checked() {
+            Ok(record) => {
+                let changed =
+                    !was_valid || was_unproven || self.graph_bindings.as_ref() != Some(&record);
+                self.graph_bindings_unproven = false;
+                self.graph_bindings = Some(record.clone());
+                self.is_graph_bindings_valid = true;
+                if changed {
+                    if let Some(observer) = &self.deps.observer {
+                        observer.graph_bindings_loaded(&record);
+                    }
+                    self.invalidate_catalog_for_graph_bindings();
+                }
+            }
+            Err(error) => {
+                let unproven = matches!(error, GraphBindingsError::Unproven(_));
+                let changed = was_valid || was_unproven != unproven;
+                let message = match &error {
+                    GraphBindingsError::Unavailable(error) => error.to_string(),
+                    GraphBindingsError::Unproven(error) => error.to_string(),
+                };
+                self.graph_bindings_unproven = unproven;
+                self.is_graph_bindings_valid = false;
+                self.graph_bindings = None;
+                if was_valid || self.registry.current().is_some() {
+                    eprintln!("luwe-audio-grant-authority: graph bindings rejected: {message}");
+                }
+                if changed {
+                    if let Some(observer) = &self.deps.observer {
+                        observer.graph_bindings_rejected();
+                    }
+                }
+                self.withdraw_catalog(AuthorityClose::GraphBindingsUnavailable);
+            }
+        }
+    }
+
+    fn invalidate_catalog_for_graph_bindings(&mut self) {
+        let Some(device_grants) = self
+            .device_grants
+            .clone()
+            .filter(|_| self.is_device_grants_valid)
+        else {
+            self.withdraw_catalog(AuthorityClose::GraphBindingsChanged);
+            return;
+        };
+        let Some(graph_bindings) = self.current_graph_bindings().cloned() else {
+            self.withdraw_catalog(AuthorityClose::GraphBindingsChanged);
+            return;
+        };
+        match self
+            .registry
+            .invalidate_affected_bindings(&device_grants, &graph_bindings)
+        {
+            BindingInvalidation::Unchanged => {}
+            BindingInvalidation::Withdrawn => {
+                self.withdraw_catalog(AuthorityClose::GraphBindingsChanged);
+            }
+            BindingInvalidation::Reduced(snapshot) => {
+                if let Err(error) = write_protected_catalog(
+                    std::path::Path::new(&self.config.grants_path),
+                    self.config.authority.uid,
+                    &snapshot,
+                ) {
+                    eprintln!(
+                        "luwe-audio-grant-authority: reduced catalog copy write failed: {error}"
+                    );
+                    self.withdraw_catalog(AuthorityClose::GraphBindingsChanged);
+                    return;
+                }
+                self.push_snapshot_to_publishers(&snapshot);
+            }
+        }
+    }
+
+    fn current_graph_bindings(&self) -> Option<&GraphBindingRecord> {
+        if !self.is_graph_bindings_valid
+            || self.graph_bindings_unproven
+            || !self.is_device_grants_valid
+        {
+            return None;
+        }
+        let record = self.graph_bindings.as_ref()?;
+        if Some(record.registrar_generation) != self.registrar_generation {
+            return None;
+        }
+        Some(record)
     }
 
     fn withdraw_catalog(&mut self, reason: AuthorityClose) {
@@ -654,9 +863,27 @@ impl AuthorityServer {
             let _ = self.send_to_index(index, &encode_error(&error));
             return None;
         };
+        let Some(graph_bindings) = self.current_graph_bindings() else {
+            let code = if self.graph_bindings_unproven && self.is_device_grants_valid {
+                ErrorCode::NotAuthorized
+            } else {
+                ErrorCode::AuthorityUnavailable
+            };
+            self.notify_rejected(id, code);
+            let error = ErrorMessage { id: Some(id), code };
+            let _ = self.send_to_index(index, &encode_error(&error));
+            return None;
+        };
+        if graph_bindings.group_generation != candidate.group_generation {
+            let code = ErrorCode::NotAuthorized;
+            self.notify_rejected(id, code);
+            let error = ErrorMessage { id: Some(id), code };
+            let _ = self.send_to_index(index, &encode_error(&error));
+            return None;
+        }
         match self
             .registry
-            .plan_submission(generation, &candidate, device_grants)
+            .plan_submission(generation, &candidate, device_grants, graph_bindings)
         {
             Err(error) => {
                 let code = match error {
@@ -673,16 +900,113 @@ impl AuthorityServer {
                 }
                 None
             }
-            Ok(plan) => self.register_plan(index, id, plan),
+            Ok(plan) => self.register_plan(index, id, &candidate, plan),
         }
+    }
+
+    /// Re-read both current protected records at the registration point. A
+    /// candidate whose bindings or grants changed since submission is rejected
+    /// instead of receiving a stale receipt.
+    fn fresh_registration_inputs(
+        &self,
+        candidate: &crate::catalog::Candidate,
+        plan: &SubmissionPlan,
+    ) -> Result<(DeviceGrantRecord, GraphBindingRecord), ErrorCode> {
+        let mut grants_source = ProtectedFileDeviceGrants::new(
+            &self.config.device_grants_path,
+            self.deps.protected_owner_uid,
+        );
+        let grants = grants_source
+            .load()
+            .map_err(|_| ErrorCode::AuthorityUnavailable)?;
+        let mut bindings_source = ProtectedFileGraphBindings::new(
+            &self.config.graph_bindings_path,
+            self.config.registrar.uid,
+        );
+        let bindings = bindings_source
+            .load()
+            .map_err(|_| ErrorCode::AuthorityUnavailable)?;
+        bindings
+            .verify_against_device_grants(&grants)
+            .map_err(|_| ErrorCode::NotAuthorized)?;
+        let registrar_now =
+            active_unit_instance(self.deps.manager.as_ref(), &self.config.registrar.unit)
+                .map(|(generation, _)| generation);
+        if Some(bindings.registrar_generation) != registrar_now {
+            return Err(ErrorCode::AuthorityUnavailable);
+        }
+        if bindings.group_generation != candidate.group_generation {
+            return Err(ErrorCode::NotAuthorized);
+        }
+        AuthorityRegistry::confirm_candidate_bindings(
+            candidate,
+            &plan.bindings,
+            &grants,
+            &bindings,
+        )
+        .map_err(|error| match error {
+            RegistrationError::InvalidArgument(_) => ErrorCode::InvalidArgument,
+            RegistrationError::Conflict(_) => ErrorCode::Conflict,
+            _ => ErrorCode::NotAuthorized,
+        })?;
+        Ok((grants, bindings))
     }
 
     fn register_plan(
         &mut self,
         index: usize,
         id: OpaqueId,
+        candidate: &crate::catalog::Candidate,
         plan: SubmissionPlan,
     ) -> Option<AuthorityClose> {
+        if let Some(observer) = &self.deps.observer {
+            observer.registration_point_reached();
+        }
+        // Both the registrar and the M-R1 device policy replace or withdraw
+        // their protected records under exclusive directory locks; the
+        // authority holds shared locks on both directories across the
+        // registration-point readback, the commit and the reply so a legal
+        // withdrawal cannot interleave between the final readback and the
+        // committed snapshot.
+        let grants_lock = match lock_protected_device_grants(
+            std::path::Path::new(&self.config.device_grants_path),
+            self.deps.protected_owner_uid,
+            false,
+        ) {
+            Ok(lock) => lock,
+            Err(_) => return self.reject_registration(index, id, ErrorCode::AuthorityUnavailable),
+        };
+        let lock = match lock_protected_graph_bindings(
+            std::path::Path::new(&self.config.graph_bindings_path),
+            self.config.registrar.uid,
+            false,
+        ) {
+            Ok(lock) => lock,
+            Err(_) => return self.reject_registration(index, id, ErrorCode::AuthorityUnavailable),
+        };
+        let verified = match self.fresh_registration_inputs(candidate, &plan) {
+            Ok(inputs) => inputs,
+            Err(code) => return self.reject_registration(index, id, code),
+        };
+        self.device_grants = Some(verified.0.clone());
+        self.is_device_grants_valid = true;
+        self.graph_bindings = Some(verified.1.clone());
+        self.is_graph_bindings_valid = true;
+
+        if let Some(observer) = &self.deps.observer {
+            observer.registration_commit_reached();
+        }
+        // One more readback right before the commit: a withdrawal or a
+        // replacement that slipped past the shared lock is rejected instead of
+        // committing a snapshot that was already invalid.
+        let final_inputs = match self.fresh_registration_inputs(candidate, &plan) {
+            Ok(inputs) => inputs,
+            Err(code) => return self.reject_registration(index, id, code),
+        };
+        if final_inputs != verified {
+            return self.reject_registration(index, id, ErrorCode::Conflict);
+        }
+
         let idempotent = plan.is_idempotent();
         if !idempotent {
             if let Err(error) = write_protected_catalog(
@@ -718,6 +1042,23 @@ impl AuthorityServer {
                 return Some(AuthorityClose::SendFailed);
             }
         }
+        drop(grants_lock);
+        drop(lock);
+        None
+    }
+
+    fn reject_registration(
+        &mut self,
+        index: usize,
+        id: OpaqueId,
+        code: ErrorCode,
+    ) -> Option<AuthorityClose> {
+        self.notify_rejected(id, code);
+        let message = ErrorMessage { id: Some(id), code };
+        if self.send_to_index(index, &encode_error(&message)).is_err() {
+            return Some(AuthorityClose::SendFailed);
+        }
+        self.withdraw_catalog(AuthorityClose::RegistrationInputsChanged);
         None
     }
 

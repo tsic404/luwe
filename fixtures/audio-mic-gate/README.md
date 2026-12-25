@@ -97,6 +97,15 @@ boundary. The rounds below are where a real deployment is observed.
 | D · v2 目录真接线 | Production target host has distinct `luwe-audio-grant`, `luwe-mic-gate` and `luwe-audiod` accounts, a real managed device grant record and verified actual inputs, a current v2 candidate from real audiod, a verified readable switch, and reversible fault-drill permission. | A current candidate yields a same-version snapshot (`group_generation`/`graph_revision`/`revision`, all three kinds, complete `upstream_microphones`) and a real open/blocked capture round; cutting only the catalog/state chain yields `authority_unavailable`; restoring requires a new candidate, subscription and explicit request. | `observe-grant-authority.sh`, `observe-publisher.sh`, authority/publisher journals, protected catalog and device grant digests, audiod receipts and real media endpoint samples. Missing real-switch readback, separate accounts or reversible drill permission are recorded as missing evidence; fixtures never substitute. |
 | U · 原入口 | 在同一 D 部署，用户从真实媒体应用原入口显式申请录制可识别的合成样本。维护者只操作私有发布链（授予记录、状态发布链、socket 身份），用户不需管理权限或新增页面。 | 物理门开放时用户实际收到样本；维护者触发封禁与失证后，用户从已有应用和获准声音状态确认不可录、旧流不再收到新样本，`unknown` 不冒报开放或已证停止。恢复门状态和权威后，只有显式重新申请才产生新样本。 | 同次应用请求、合成样本及其媒体端序号、用户声音状态读回，并与 D 的三个输入轮及恢复关联；不以录到静音或 UI 单独判通过。 |
 
+Hardware capture admission also requires the protected `graph_bindings_path`
+record written by the managed graph registrar, mapping the actual opened card
+and capture inputs to their current grant, device instance and
+`binding_generation`. Its positive/negative round, permissions and observation
+script are documented in
+[`fixtures/audio-graph-bindings/README.md`](../audio-graph-bindings/README.md);
+a deployment that only accepts the v2 exchange without this binding wiring
+cannot provide the `C-R4-P-M-B` proof and keeps affected capture paths closed.
+
 ## No readable physical gate on the target
 
 If `probe-physical-gate.sh` finds no readable hardware gate, the real-wiring

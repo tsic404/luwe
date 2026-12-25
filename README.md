@@ -71,10 +71,16 @@ declared for these repositories.
 
 - `mic-gate/`: the managed audio device grant authority
   (`luwe-audio-grant-authority`), the physical microphone gate publisher and its
-  read-only subscription observer, with contract tests over real
-  `SOCK_SEQPACKET` exchange and gate endpoints.
+  read-only subscription observer, the managed graph binding registrar
+  (`luwe-audio-graph-registrar`) and its managed backend producer
+  (`luwe-audio-graph-producer`), with contract tests over real
+  `SOCK_SEQPACKET` exchange, protected records, opened device nodes and gate
+  endpoints.
 - `docs/ops/audio-grant-authority.md`: protected grant authority records,
   catalog copy ownership, install/upgrade, withdrawals and diagnostics.
+- `docs/ops/audio-graph-registrar.md`: protected `graph_bindings_path` record,
+  registrar and producer identities, proven-binding input, before-change seal,
+  generation rules and diagnostics.
 - `docs/ops/audio-mic-gate.md`: publisher protected configuration, install and
   upgrade procedure, fail-closed behavior and evidence readback.
 - `docs/ref/audio-grant-catalog.md`: the v2 grant catalog, candidate/snapshot
