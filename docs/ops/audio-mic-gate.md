@@ -86,7 +86,13 @@ Follow this order on a target deployment:
    no built-in address, unit name, mapping or freshness default.
 4. Install the `luwe-audio-grant-authority` service and its protected
    `device_grants_path` record (see
-   [`docs/ops/audio-grant-authority.md`](audio-grant-authority.md)). The
+   [`docs/ops/audio-grant-authority.md`](audio-grant-authority.md)), and the
+   managed graph registrar, its backend producer and their protected
+   `graph_bindings_path` and authorization records (see
+   [`docs/ops/audio-graph-registrar.md`](audio-graph-registrar.md)). `luwe-audiod`
+   reads `device_grants_path` and `graph_bindings_path` read-only; only the
+   grant authority writes `grants_path` and only the registrar writes
+   `graph_bindings_path`. The
    authority owns the v2 catalog copy at `grants_path`; the publisher never
    writes it. A missing or invalid authority or `gates: [{"kind":"none"}]` keeps
    an unwired deployment fail-closed.
@@ -137,7 +143,7 @@ generation change.
 | Socket path, socket group or publisher unit change | Update the protected config and restart `luwe-audio-mic-gate.service`; update `luwe-audiod` to read the same new config. | The running publisher exits non-zero instead of hot-swapping the socket; the system manager restarts it with the new endpoint. Old connections are gone. |
 | Grant authority restart, upgrade or unit instance change | Restart `luwe-audio-grant-authority.service` through the system manager. | The new authority instance starts with no catalog. The publisher rejects the old authority instance, drops the catalog and closes affected gate subscriptions; `luwe-audiod` resubmits a current candidate. No old snapshot is reused. |
 | `luwe-audiod` restart or upgrade | Restart through the audio failure group supervisor. | The consumer `InvocationID`/`MainPID` changes; the publisher closes old connections and accepts the new consumer instance. |
-| Unplug/replug, profile switch or graph rebuild | Update the protected managed device grant record, then have audiod submit the current graph candidate. | The authority issues new Ref generations for affected objects; `luwe-audiod` re-subscribes and the publisher only answers watches matching the current catalog with a fresh readback. Unaffected subscriptions on unchanged records continue. |
+| Unplug/replug, profile switch or graph rebuild | For a profile switch, send the `before-change` seal and wait for `sealed` before applying it. Update the protected managed device grant record when the device facts change, then have audiod submit a higher-`graph_revision` candidate. | The authority immediately withdraws affected old catalog evidence on a binding replacement or withdrawal, issues new Ref generations for affected objects, and keeps unrelated paths; `luwe-audiod` re-subscribes and the publisher only answers watches matching the current catalog with a fresh readback. Unaffected subscriptions on unchanged records continue. |
 | Roll back or remove the publisher | Stop and disable `luwe-audio-mic-gate.service` (or uninstall it). | Physical gate evidence is unavailable; applicable microphone capture endpoints return `authority_unavailable` and no microphone is advertised. This is the safe failed/unwired state. |
 | Deployments with no readable physical gate | Complete the initial install with `gates: [{"kind":"none"}]` (matched watch with a current catalog endpoint publishes `state=unknown`) or empty `sources`/catalog (watch is closed). | `luwe-audiod` returns `authority_unavailable` for applicable endpoints and reports the hardware gate as `null` in `set_privacy_block` receipts. No `open` is ever published. |
 

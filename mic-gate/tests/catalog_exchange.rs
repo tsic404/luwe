@@ -554,9 +554,19 @@ fn device_grants_change_withdraws_catalog_and_requires_a_current_candidate() {
     );
 
     deployment.write_device_grants(&standard_device_grants());
+    assert_eq!(
+        deployment
+            .submit_candidate(&standard_candidate(1))
+            .expect_err("withdrawn graph revision cannot re-register at the same revision")
+            .code,
+        ErrorCode::Conflict
+    );
+    let mut renewed = standard_candidate(2);
+    renewed.software_endpoints[0].endpoint_ref.generation = id("7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a");
+    renewed.software_endpoints[1].endpoint_ref.generation = id("7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b");
     let current = deployment
-        .submit_candidate(&standard_candidate(1))
-        .expect("candidate after grants return");
+        .submit_candidate(&renewed)
+        .expect("higher revision after grants return");
     assert_eq!(current.revision, 2);
     assert_ne!(
         current.endpoints[0].endpoint_ref,

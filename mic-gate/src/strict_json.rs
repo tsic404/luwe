@@ -36,6 +36,20 @@ pub fn unique_object<'a>(value: &'a Value, keys: &[&str]) -> Option<&'a Map<Stri
     Some(object)
 }
 
+/// `serde_json::Value` deserializes arrays into derived structs through their
+/// positional field visitor. Closed record parsers therefore check the JSON
+/// object shape explicitly before handing the value to serde.
+pub fn has_object_record_shape(value: &Value, tables: &[&str]) -> bool {
+    let Some(object) = value.as_object() else {
+        return false;
+    };
+    tables.iter().all(|table| match object.get(*table) {
+        Some(Value::Array(items)) => items.iter().all(Value::is_object),
+        Some(_) => false,
+        None => true,
+    })
+}
+
 struct UniqueValue(Value);
 
 impl<'de> Deserialize<'de> for UniqueValue {

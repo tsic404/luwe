@@ -28,7 +28,8 @@ use luwe_audio_mic_gate::config::{
     PublisherIdentity, SocketConfig, SourceGates,
 };
 use luwe_audio_mic_gate::device_grants::{
-    DeviceGrant, DeviceGrantRecord, DeviceInput, InputCapability,
+    remove_protected_device_grants, write_protected_device_grants, DeviceGrant, DeviceGrantRecord,
+    DeviceInput, InputCapability,
 };
 use luwe_audio_mic_gate::exchange::{
     encode_candidate, parse_server_message, CandidateRequest, ErrorCode, ErrorMessage,
@@ -36,6 +37,10 @@ use luwe_audio_mic_gate::exchange::{
 };
 use luwe_audio_mic_gate::gate::{GateObservation, PhysicalGate};
 use luwe_audio_mic_gate::grants::write_protected_catalog;
+use luwe_audio_mic_gate::graph_bindings::{
+    remove_protected_graph_bindings, write_protected_graph_bindings, GraphBindingRecord,
+    GraphCardBinding, GraphInputBinding,
+};
 use luwe_audio_mic_gate::ids::{OpaqueId, OsIdGenerator, Reference};
 use luwe_audio_mic_gate::instance::{InstanceError, SystemManager, UnitInstance};
 use luwe_audio_mic_gate::protocol::{encode_watch, ParsedWatch, StatePacket};
@@ -53,6 +58,9 @@ use luwe_audio_mic_gate::strict_json::Nullable;
 pub const AUTHORITY_UNIT: &str = "luwe-audio-mic-gate.service";
 pub const GRANT_AUTHORITY_UNIT: &str = "luwe-audio-grant-authority.service";
 pub const CONSUMER_UNIT: &str = "luwe-audiod.service";
+pub const REGISTRAR_UNIT: &str = "luwe-audio-graph-registrar.service";
+pub const PRODUCER_UNIT: &str = "luwe-audio-graph-producer.service";
+pub const BACKEND_UNIT: &str = "luwe-audio-pipewire.service";
 pub const SOURCE_HEX: &str = "00112233445566778899aabbccddeeff";
 pub const OTHER_SOURCE_HEX: &str = "11112233445566778899aabbccddeeff";
 pub const GRANT_HEX: &str = "ffeeddccbbaa99887766554433221100";
@@ -61,6 +69,17 @@ pub const PUBLISHER_GENERATION_HEX: &str = "0102030405060708090a0b0c0d0e0f10";
 pub const GRANT_AUTHORITY_GENERATION_HEX: &str = "0a0b0c0d0e0f10010203040506070809";
 pub const CONSUMER_GENERATION_HEX: &str = "aabbccddeeff00112233445566778899";
 pub const CONSUMER_GENERATION2_HEX: &str = "1234567890abcdef1234567890abcdef";
+pub const REGISTRAR_GENERATION_HEX: &str = "1a1b1c1d1e1f20010203040506070809";
+pub const PRODUCER_GENERATION_HEX: &str = "1b1c1d1e1f2001020304050607080910";
+pub const BACKEND_GENERATION_HEX: &str = "2a2b2c2d2e2f30010203040506070809";
+pub const CARD_SERIAL: u64 = 100;
+pub const MIC1_SERIAL: u64 = 200;
+pub const MIC2_SERIAL: u64 = 201;
+pub const LINE_SERIAL: u64 = 202;
+pub const CARD_BINDING_GENERATION_HEX: &str = "3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a";
+pub const MIC1_BINDING_GENERATION_HEX: &str = "3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b";
+pub const MIC2_BINDING_GENERATION_HEX: &str = "3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c";
+pub const LINE_BINDING_GENERATION_HEX: &str = "3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d";
 
 pub const GROUP_HEX: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 pub const CARD_GRAPH_INSTANCE: &str = "b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1";
@@ -145,6 +164,45 @@ pub fn standard_device_grants() -> DeviceGrantRecord {
     }
 }
 
+pub fn graph_bindings_for(grants: &DeviceGrantRecord) -> GraphBindingRecord {
+    let mut cards = Vec::new();
+    let mut inputs = Vec::new();
+    let mut generation_byte: u8 = 0x3a;
+    for (index, grant) in grants.grants.iter().enumerate() {
+        let card_serial = 100 + index as u64;
+        let card_generation = OpaqueId::from_bytes([generation_byte; 16]);
+        generation_byte += 1;
+        cards.push(GraphCardBinding {
+            serial: card_serial,
+            grant: grant.grant,
+            device_instance: grant.device_instance,
+            binding_generation: card_generation,
+        });
+        for input in &grant.inputs {
+            let input_serial = 200 + inputs.len() as u64;
+            let input_generation = OpaqueId::from_bytes([generation_byte; 16]);
+            generation_byte += 1;
+            inputs.push(GraphInputBinding {
+                serial: input_serial,
+                card_serial,
+                actual_input: input.actual_input,
+                binding_generation: input_generation,
+            });
+        }
+    }
+    GraphBindingRecord {
+        v: 1,
+        group_generation: id(GROUP_HEX),
+        registrar_generation: id(REGISTRAR_GENERATION_HEX),
+        cards,
+        inputs,
+    }
+}
+
+pub fn standard_graph_bindings() -> GraphBindingRecord {
+    graph_bindings_for(&standard_device_grants())
+}
+
 pub fn graph_key(instance: &str) -> GraphKey {
     GraphKey {
         group_generation: id(GROUP_HEX),
@@ -215,6 +273,7 @@ pub fn standard_catalog() -> CatalogSnapshot {
             audiod_generation,
             &standard_candidate(1),
             &standard_device_grants(),
+            &standard_graph_bindings(),
         )
         .expect("standard catalog plan");
     registry.commit(plan);
@@ -343,6 +402,8 @@ pub enum ObservedEvent {
     CatalogLost(CatalogLoss),
     AuthorityCatalogRegistered(CatalogSnapshot),
     AuthorityCatalogWithdrawn(AuthorityClose),
+    AuthorityGraphBindingsLoaded(GraphBindingRecord),
+    AuthorityGraphBindingsRejected,
     AuthorityCandidateRejected {
         id: OpaqueId,
         code: ErrorCode,
@@ -356,6 +417,8 @@ pub enum ObservedEvent {
 pub struct Recorder {
     events: Mutex<Vec<ObservedEvent>>,
     changed: Condvar,
+    registration_pause: Mutex<Option<Arc<RegistrationPause>>>,
+    registration_commit_pause: Mutex<Option<Arc<RegistrationPause>>>,
 }
 
 impl Recorder {
@@ -363,6 +426,8 @@ impl Recorder {
         Arc::new(Self {
             events: Mutex::new(Vec::new()),
             changed: Condvar::new(),
+            registration_pause: Mutex::new(None),
+            registration_commit_pause: Mutex::new(None),
         })
     }
 
@@ -370,15 +435,28 @@ impl Recorder {
         self.events.lock().expect("recorder lock").clone()
     }
 
+    pub fn event_count(&self) -> usize {
+        self.events.lock().expect("recorder lock").len()
+    }
+
     pub fn wait_for(
         &self,
+        predicate: impl Fn(&ObservedEvent) -> bool,
+        timeout: Duration,
+    ) -> Option<ObservedEvent> {
+        self.wait_for_after(0, predicate, timeout)
+    }
+
+    pub fn wait_for_after(
+        &self,
+        start: usize,
         predicate: impl Fn(&ObservedEvent) -> bool,
         timeout: Duration,
     ) -> Option<ObservedEvent> {
         let deadline = Instant::now() + timeout;
         let mut events = self.events.lock().expect("recorder lock");
         loop {
-            if let Some(event) = events.iter().find(|event| predicate(event)) {
+            if let Some(event) = events.iter().skip(start).find(|event| predicate(event)) {
                 return Some(event.clone());
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -395,6 +473,43 @@ impl Recorder {
 
     fn push(&self, event: ObservedEvent) {
         self.events.lock().expect("recorder lock").push(event);
+        self.changed.notify_all();
+    }
+}
+
+#[derive(Default)]
+pub struct RegistrationPause {
+    reached: Mutex<bool>,
+    released: Mutex<bool>,
+    changed: Condvar,
+}
+
+impl RegistrationPause {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    pub fn wait_reached(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let mut reached = self.reached.lock().expect("pause lock");
+        loop {
+            if *reached {
+                return true;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            let (guard, _) = self
+                .changed
+                .wait_timeout(reached, remaining)
+                .expect("pause wait");
+            reached = guard;
+        }
+    }
+
+    pub fn release(&self) {
+        *self.released.lock().expect("pause release lock") = true;
         self.changed.notify_all();
     }
 }
@@ -440,6 +555,46 @@ impl AuthorityObserver for Recorder {
     fn connection_closed(&self, peer: PeerCredentials, reason: AuthorityClose) {
         self.push(ObservedEvent::AuthorityClosed { peer, reason });
     }
+
+    fn graph_bindings_loaded(&self, record: &GraphBindingRecord) {
+        self.push(ObservedEvent::AuthorityGraphBindingsLoaded(record.clone()));
+    }
+
+    fn graph_bindings_rejected(&self) {
+        self.push(ObservedEvent::AuthorityGraphBindingsRejected);
+    }
+
+    fn registration_point_reached(&self) {
+        let pause = self
+            .registration_pause
+            .lock()
+            .expect("registration pause lock")
+            .take();
+        if let Some(pause) = pause {
+            *pause.reached.lock().expect("pause reached lock") = true;
+            pause.changed.notify_all();
+            let mut released = pause.released.lock().expect("pause released lock");
+            while !*released {
+                released = pause.changed.wait(released).expect("pause wait release");
+            }
+        }
+    }
+
+    fn registration_commit_reached(&self) {
+        let pause = self
+            .registration_commit_pause
+            .lock()
+            .expect("registration commit pause lock")
+            .take();
+        if let Some(pause) = pause {
+            *pause.reached.lock().expect("pause reached lock") = true;
+            pause.changed.notify_all();
+            let mut released = pause.released.lock().expect("pause released lock");
+            while !*released {
+                released = pause.changed.wait(released).expect("pause wait release");
+            }
+        }
+    }
 }
 
 pub struct TestDeployment {
@@ -447,6 +602,7 @@ pub struct TestDeployment {
     pub publisher_config: DeploymentConfig,
     pub authority_config: AuthorityDeploymentConfig,
     pub device_grants_path: PathBuf,
+    pub graph_bindings_path: PathBuf,
     pub socket_path: PathBuf,
     pub authority_socket_path: PathBuf,
     pub catalog_path: PathBuf,
@@ -491,7 +647,15 @@ impl TestDeployment {
         let socket_path = dir.join("control.sock");
         let authority_socket_path = dir.join("catalog.sock");
         let catalog_path = dir.join("catalog.json");
-        let device_grants_path = dir.join("device-grants.json");
+        let device_dir = dir.join("device");
+        let graph_dir = dir.join("graph");
+        fs::create_dir_all(&device_dir).expect("device dir");
+        fs::create_dir_all(&graph_dir).expect("graph dir");
+        fs::set_permissions(&device_dir, fs::Permissions::from_mode(0o700))
+            .expect("device dir mode");
+        fs::set_permissions(&graph_dir, fs::Permissions::from_mode(0o700)).expect("graph dir mode");
+        let device_grants_path = device_dir.join("device-grants.json");
+        let graph_bindings_path = graph_dir.join("bindings.json");
         let authority_config_path = dir.join("authority.json");
         let publisher_config_path = dir.join("deployment.json");
         let group = current_group_name();
@@ -514,8 +678,13 @@ impl TestDeployment {
                 unit: AUTHORITY_UNIT.into(),
                 uid,
             },
+            registrar: PeerIdentity {
+                unit: REGISTRAR_UNIT.into(),
+                uid,
+            },
             grants_path: catalog_path.to_string_lossy().into_owned(),
             device_grants_path: device_grants_path.to_string_lossy().into_owned(),
+            graph_bindings_path: graph_bindings_path.to_string_lossy().into_owned(),
         };
         let mut publisher_config = DeploymentConfig {
             socket: SocketConfig {
@@ -554,6 +723,12 @@ impl TestDeployment {
         .expect("write device grants");
         fs::set_permissions(&device_grants_path, fs::Permissions::from_mode(0o644))
             .expect("device grants mode");
+        write_protected_graph_bindings(
+            &graph_bindings_path,
+            uid,
+            &graph_bindings_for(&device_grants),
+        )
+        .expect("write graph bindings");
         fs::write(
             &authority_config_path,
             serde_json::to_vec_pretty(&authority_config).expect("authority config json"),
@@ -582,6 +757,8 @@ impl TestDeployment {
         manager.set_active(AUTHORITY_UNIT, PUBLISHER_GENERATION_HEX, pid);
         manager.set_active(GRANT_AUTHORITY_UNIT, GRANT_AUTHORITY_GENERATION_HEX, pid);
         manager.set_active(CONSUMER_UNIT, CONSUMER_GENERATION_HEX, pid);
+        manager.set_active(REGISTRAR_UNIT, REGISTRAR_GENERATION_HEX, pid);
+        manager.set_active(BACKEND_UNIT, BACKEND_GENERATION_HEX, pid);
         let clock: Arc<dyn MonotonicClock> = Arc::new(BoottimeClock);
         let recorder = Recorder::new();
         let shutdown = Arc::new(AtomicBool::new(false));
@@ -633,6 +810,7 @@ impl TestDeployment {
             publisher_config,
             authority_config,
             device_grants_path,
+            graph_bindings_path,
             socket_path,
             authority_socket_path,
             catalog_path,
@@ -661,16 +839,40 @@ impl TestDeployment {
         fs::rename(&temporary, self.publisher_config_path()).expect("replace config");
     }
 
-    pub fn write_device_grants(&self, record: &DeviceGrantRecord) {
-        let temporary = self.dir.join("device-grants.tmp");
+    pub fn authority_config_path(&self) -> PathBuf {
+        self.dir.join("authority.json")
+    }
+
+    pub fn write_authority_config(&self, config: &AuthorityDeploymentConfig) {
+        let temporary = self.dir.join("authority.json.tmp");
         fs::write(
             &temporary,
-            serde_json::to_vec_pretty(record).expect("device grants json"),
+            serde_json::to_vec_pretty(config).expect("authority config json"),
         )
-        .expect("write device grants");
+        .expect("write authority config");
         fs::set_permissions(&temporary, fs::Permissions::from_mode(0o644))
-            .expect("device grants mode");
-        fs::rename(&temporary, &self.device_grants_path).expect("replace device grants");
+            .expect("authority config mode");
+        fs::rename(&temporary, self.authority_config_path()).expect("replace authority config");
+    }
+
+    pub fn write_device_grants(&self, record: &DeviceGrantRecord) {
+        write_protected_device_grants(&self.device_grants_path, current_uid(), record)
+            .expect("write device grants");
+    }
+
+    pub fn remove_device_grants(&self) {
+        remove_protected_device_grants(&self.device_grants_path, current_uid())
+            .expect("remove device grants");
+    }
+
+    pub fn write_graph_bindings(&self, record: &GraphBindingRecord) {
+        write_protected_graph_bindings(&self.graph_bindings_path, current_uid(), record)
+            .expect("write graph bindings");
+    }
+
+    pub fn remove_graph_bindings(&self) {
+        remove_protected_graph_bindings(&self.graph_bindings_path, current_uid())
+            .expect("remove graph bindings");
     }
 
     pub fn write_catalog_copy(&self, snapshot: &CatalogSnapshot) {
@@ -729,6 +931,26 @@ impl TestDeployment {
             Some(ObservedEvent::CatalogLost(loss)) => loss,
             other => panic!("publisher did not report catalog loss: {other:?}"),
         }
+    }
+
+    pub fn pause_next_registration(&self) -> Arc<RegistrationPause> {
+        let pause = RegistrationPause::new();
+        *self
+            .recorder
+            .registration_pause
+            .lock()
+            .expect("registration pause lock") = Some(pause.clone());
+        pause
+    }
+
+    pub fn pause_next_registration_commit(&self) -> Arc<RegistrationPause> {
+        let pause = RegistrationPause::new();
+        *self
+            .recorder
+            .registration_commit_pause
+            .lock()
+            .expect("registration commit pause lock") = Some(pause.clone());
+        pause
     }
 
     fn stop_inner(&mut self) -> (Result<(), ServerError>, Result<(), AuthorityServerError>) {

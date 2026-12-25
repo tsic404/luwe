@@ -3,11 +3,18 @@ use std::path::PathBuf;
 
 use luwe_audio_mic_gate::catalog::{CatalogSnapshot, EndpointKind};
 use luwe_audio_mic_gate::config::{
-    AuthorityDeploymentConfig, DeploymentConfig, GateSpec, DEFAULT_AUTHORITY_CONFIG_PATH,
-    DEFAULT_CATALOG_SOCKET_PATH, DEFAULT_CONFIG_PATH, DEFAULT_DEVICE_GRANTS_PATH,
-    DEFAULT_GRANTS_PATH,
+    AuthorityDeploymentConfig, DeploymentConfig, GateSpec, ProducerDeploymentConfig,
+    RegistrarDeploymentConfig, DEFAULT_AUTHORITY_CONFIG_PATH, DEFAULT_BACKEND_AUTHORIZATION_PATH,
+    DEFAULT_BACKEND_SOCKET_PATH, DEFAULT_CATALOG_SOCKET_PATH, DEFAULT_CHANGE_GATE_PATH,
+    DEFAULT_CONFIG_PATH, DEFAULT_DEVICE_GRANTS_PATH, DEFAULT_GRANTS_PATH,
+    DEFAULT_GRAPH_BINDINGS_PATH, DEFAULT_GRAPH_PROBE_COMMAND, DEFAULT_PIPEWIRE_RUNTIME_DIR,
+    DEFAULT_PRODUCER_CONFIG_PATH, DEFAULT_REGISTRAR_CONFIG_PATH,
 };
 use luwe_audio_mic_gate::device_grants::{DeviceGrantRecord, InputCapability};
+use luwe_audio_mic_gate::graph_bindings::GraphBindingRecord;
+use luwe_audio_mic_gate::graph_producer::BackendAuthorization;
+use luwe_audio_mic_gate::ids::OpaqueId;
+use luwe_audio_mic_gate::proven_bindings::ProvenBindingRecord;
 use luwe_audio_mic_gate::socket::{SOCKET_DIRECTORY_MODE, SOCKET_FILE_MODE};
 
 fn repository_root() -> PathBuf {
@@ -124,6 +131,7 @@ fn ci_workflow_runs_the_repository_checks_and_each_fixture_syntax_check() {
         "cargo build --locked",
         "cargo test --locked",
         "for script in fixtures/audio-mic-gate/*.sh",
+        "fixtures/audio-graph-bindings/*.sh",
         "bash -n \"$script\"",
     ] {
         assert!(
@@ -146,14 +154,27 @@ fn makefile_installs_binaries_units_and_protected_record_examples() {
         "install -Dm0755 target/release/luwe-audio-mic-gate $(DESTDIR)/usr/bin/luwe-audio-mic-gate",
         "install -Dm0755 target/release/luwe-audio-mic-gate-watch $(DESTDIR)/usr/bin/luwe-audio-mic-gate-watch",
         "install -Dm0755 target/release/luwe-audio-grant-authority $(DESTDIR)/usr/bin/luwe-audio-grant-authority",
+        "install -Dm0755 target/release/luwe-audio-graph-registrar $(DESTDIR)/usr/bin/luwe-audio-graph-registrar",
+        "install -Dm0755 target/release/luwe-audio-graph-producer $(DESTDIR)/usr/bin/luwe-audio-graph-producer",
+        "install -Dm0755 target/release/luwe-audio-graph-change $(DESTDIR)/usr/bin/luwe-audio-graph-change",
         "install -Dm0644 packaging/systemd/luwe-audio-mic-gate.service $(DESTDIR)/usr/lib/systemd/system/luwe-audio-mic-gate.service",
         "install -Dm0644 packaging/systemd/luwe-audio-grant-authority.service $(DESTDIR)/usr/lib/systemd/system/luwe-audio-grant-authority.service",
+        "install -Dm0644 packaging/systemd/luwe-audio-graph-registrar.service $(DESTDIR)/usr/lib/systemd/system/luwe-audio-graph-registrar.service",
+        "install -Dm0644 packaging/systemd/luwe-audio-graph-producer.service $(DESTDIR)/usr/lib/systemd/system/luwe-audio-graph-producer.service",
+        "install -Dm0644 packaging/systemd/luwe-audio-wireplumber.service.d/20-luwe-graph-registrar.conf $(DESTDIR)/usr/lib/systemd/system/luwe-audio-wireplumber.service.d/20-luwe-graph-registrar.conf",
+        "install -Dm0644 packaging/systemd/luwe-audio-pipewire.service.d/20-luwe-graph-producer.conf $(DESTDIR)/usr/lib/systemd/system/luwe-audio-pipewire.service.d/20-luwe-graph-producer.conf",
         "install -Dm0644 packaging/sysusers.d/luwe-audio-mic-gate.conf $(DESTDIR)/usr/lib/sysusers.d/luwe-audio-mic-gate.conf",
         "install -Dm0644 packaging/sysusers.d/luwe-audio-grant-authority.conf $(DESTDIR)/usr/lib/sysusers.d/luwe-audio-grant-authority.conf",
+        "install -Dm0644 packaging/sysusers.d/luwe-audio-graph-registrar.conf $(DESTDIR)/usr/lib/sysusers.d/luwe-audio-graph-registrar.conf",
         "install -Dm0644 packaging/examples/audio-mic-gate.json $(DESTDIR)/usr/share/luwe/audio-mic-gate/deployment.json.example",
         "install -Dm0644 packaging/examples/audio-grant-authority.json $(DESTDIR)/usr/share/luwe/audio-grant/authority.json.example",
         "install -Dm0644 packaging/examples/audio-device-grants.json $(DESTDIR)/usr/share/luwe/audio-grant/device-grants.json.example",
         "install -Dm0644 packaging/examples/audio-grant-catalog.json $(DESTDIR)/usr/share/luwe/audio-grant/catalog.json.example",
+        "install -Dm0644 packaging/examples/audio-graph-registrar.json $(DESTDIR)/usr/share/luwe/audio-graph/registrar.json.example",
+        "install -Dm0644 packaging/examples/audio-graph-producer.json $(DESTDIR)/usr/share/luwe/audio-graph/producer.json.example",
+        "install -Dm0644 packaging/examples/audio-graph-authorization.json $(DESTDIR)/usr/share/luwe/audio-graph/authorization.json.example",
+        "install -Dm0644 packaging/examples/audio-graph-bindings.json $(DESTDIR)/usr/share/luwe/audio-graph/bindings.json.example",
+        "install -Dm0644 packaging/examples/audio-proven-bindings.json $(DESTDIR)/usr/share/luwe/audio-graph/proven-bindings.json.example",
     ] {
         assert!(makefile.contains(expected), "Makefile is missing {expected}");
     }
@@ -197,6 +218,12 @@ fn shipped_config_and_grant_examples_are_contract_valid_and_fail_closed() {
     assert_eq!(authority.socket.path, DEFAULT_CATALOG_SOCKET_PATH);
     assert_eq!(authority.grants_path, DEFAULT_GRANTS_PATH);
     assert_eq!(authority.device_grants_path, DEFAULT_DEVICE_GRANTS_PATH);
+    assert_eq!(authority.graph_bindings_path, DEFAULT_GRAPH_BINDINGS_PATH);
+    assert!(authority.graph_bindings_path.starts_with("/run/"));
+    assert_eq!(
+        DEFAULT_GRAPH_BINDINGS_PATH,
+        "/run/luwe/audio-graph/bindings.json"
+    );
     assert_eq!(
         DEFAULT_AUTHORITY_CONFIG_PATH,
         "/etc/luwe/audio-grant-authority.json"
@@ -212,6 +239,81 @@ fn shipped_config_and_grant_examples_are_contract_valid_and_fail_closed() {
     assert_ne!(authority.authority.uid, authority.audiod.uid);
     assert_ne!(authority.authority.uid, authority.publisher.uid);
     assert_ne!(authority.audiod.uid, authority.publisher.uid);
+    assert_eq!(
+        authority.registrar.unit,
+        "luwe-audio-graph-registrar.service"
+    );
+    assert_ne!(authority.registrar.uid, authority.authority.uid);
+    assert_ne!(authority.registrar.uid, authority.audiod.uid);
+    assert_ne!(authority.registrar.uid, authority.publisher.uid);
+
+    let registrar_text = read_repository_file("packaging/examples/audio-graph-registrar.json");
+    let registrar = RegistrarDeploymentConfig::from_json(registrar_text.as_bytes())
+        .expect("registrar config validates");
+    assert_eq!(registrar.registrar.unit, authority.registrar.unit);
+    assert_eq!(registrar.registrar.uid, authority.registrar.uid);
+    assert_eq!(registrar.graph_bindings_path, authority.graph_bindings_path);
+    assert_eq!(registrar.device_grants_path, authority.device_grants_path);
+    assert_eq!(registrar.backend_socket.path, DEFAULT_BACKEND_SOCKET_PATH);
+    assert_eq!(registrar.backend_socket.group, "luwe-audiod");
+    assert_eq!(registrar.backend.unit, "luwe-audio-graph-producer.service");
+    assert_eq!(
+        DEFAULT_REGISTRAR_CONFIG_PATH,
+        "/etc/luwe/audio-graph-registrar.json"
+    );
+    assert_ne!(registrar.registrar.uid, registrar.backend.uid);
+    assert_ne!(registrar.registrar.unit, registrar.backend.unit);
+
+    let producer_text = read_repository_file("packaging/examples/audio-graph-producer.json");
+    let producer = ProducerDeploymentConfig::from_json(producer_text.as_bytes())
+        .expect("producer config validates");
+    assert_eq!(producer.producer.unit, "luwe-audio-graph-producer.service");
+    assert_eq!(producer.producer.uid, registrar.backend.uid);
+    assert_eq!(producer.pipewire.unit, "luwe-audio-pipewire.service");
+    assert_eq!(producer.pipewire.uid, producer.producer.uid);
+    assert_eq!(producer.audiod.unit, "luwe-audiod.service");
+    assert_eq!(producer.audiod.uid, producer.producer.uid);
+    assert_eq!(producer.registrar.unit, authority.registrar.unit);
+    assert_eq!(producer.registrar.uid, authority.registrar.uid);
+    assert_eq!(producer.backend_socket, registrar.backend_socket);
+    assert_eq!(producer.change_gate.path, DEFAULT_CHANGE_GATE_PATH);
+    assert_eq!(producer.change_gate.group, "luwe-audiod");
+    assert_eq!(producer.pipewire_runtime_dir, DEFAULT_PIPEWIRE_RUNTIME_DIR);
+    assert_eq!(producer.graph_probe_command, DEFAULT_GRAPH_PROBE_COMMAND);
+    assert_eq!(producer.device_grants_path, registrar.device_grants_path);
+    assert_eq!(producer.graph_bindings_path, authority.graph_bindings_path);
+    assert_eq!(
+        producer.backend_authorization_path,
+        DEFAULT_BACKEND_AUTHORIZATION_PATH
+    );
+    assert_eq!(
+        DEFAULT_PRODUCER_CONFIG_PATH,
+        "/etc/luwe/audio-graph-producer.json"
+    );
+
+    let bindings_text = read_repository_file("packaging/examples/audio-graph-bindings.json");
+    let bindings = GraphBindingRecord::from_json(bindings_text.as_bytes())
+        .expect("graph bindings example validates");
+    assert_eq!(bindings.v, 1);
+    assert_eq!(
+        bindings.group_generation,
+        OpaqueId::parse("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").expect("group")
+    );
+    assert_eq!(
+        bindings.registrar_generation,
+        OpaqueId::parse("1a1b1c1d1e1f20010203040506070809").expect("registrar")
+    );
+    assert!(!bindings.cards.is_empty());
+    assert!(!bindings.inputs.is_empty());
+    for input in &bindings.inputs {
+        assert!(bindings.card(input.card_serial).is_some());
+    }
+
+    let proven_text = read_repository_file("packaging/examples/audio-proven-bindings.json");
+    let proven = ProvenBindingRecord::from_json(proven_text.as_bytes())
+        .expect("proven bindings example validates");
+    assert_eq!(proven.group_generation, bindings.group_generation);
+    assert!(!proven.cards.is_empty());
 
     let device_grants_text = read_repository_file("packaging/examples/audio-device-grants.json");
     let device_grants = DeviceGrantRecord::from_json(device_grants_text.as_bytes())
@@ -225,6 +327,25 @@ fn shipped_config_and_grant_examples_are_contract_valid_and_fail_closed() {
             }
         }
     }
+
+    let authorization_text =
+        read_repository_file("packaging/examples/audio-graph-authorization.json");
+    let authorization = BackendAuthorization::from_json(authorization_text.as_bytes())
+        .expect("backend authorization example validates");
+    assert_eq!(authorization.v, 1);
+    assert!(!authorization.entries.is_empty());
+    assert_eq!(
+        authorization.entries[0].grant,
+        device_grants.grants[0].grant
+    );
+    assert_eq!(
+        authorization.entries[0].device_instance,
+        device_grants.grants[0].device_instance
+    );
+    assert_eq!(
+        authorization.entries[0].inputs[0].actual_input,
+        device_grants.grants[0].inputs[0].actual_input
+    );
 
     let catalog_text = read_repository_file("packaging/examples/audio-grant-catalog.json");
     let catalog =
@@ -305,13 +426,19 @@ fn operations_doc_covers_protected_config_grant_reload_install_and_fail_closed_r
     for expected in [
         "/etc/luwe/audio-grant-authority.json",
         "/etc/luwe/audio-device-grants.json",
+        "/etc/luwe/audio-graph-registrar.json",
+        "/run/luwe/audio-graph/bindings.json",
         "/var/lib/luwe-audio-grant/catalog.json",
         "/run/luwe/audio-grant/catalog.sock",
         "luwe-audio-grant-authority.service",
+        "luwe-audio-graph-registrar.service",
         "luwe-audio-grant",
+        "luwe-graph-registrar",
         "luwe-audiod",
         "luwe-mic-gate",
         "grants_path",
+        "graph_bindings_path",
+        "device_grants_path",
         "0710",
         "0660",
         "SOCK_SEQPACKET",
@@ -325,7 +452,170 @@ fn operations_doc_covers_protected_config_grant_reload_install_and_fail_closed_r
             "grant authority operations doc does not mention {expected}"
         );
     }
-    assert!(!authority_doc.contains("0750"));
+    assert!(
+        !authority_doc.contains("RuntimeDirectoryMode=0750"),
+        "the exchange socket directory must not be described as 0750"
+    );
+}
+
+#[test]
+fn graph_registrar_unit_and_dropin_bind_to_wireplumber_without_joining_failure_group() {
+    let unit = read_repository_file("packaging/systemd/luwe-audio-graph-registrar.service");
+    for expected in [
+        "ExecStart=/usr/bin/luwe-audio-graph-registrar",
+        "User=luwe-graph-registrar",
+        "Group=luwe-audiod",
+        "BindsTo=luwe-audio-wireplumber.service",
+        "PartOf=luwe-audio-group.target",
+        "EnvironmentFile=/run/luwe/audio-supervisor/current-group.env",
+        "RuntimeDirectory=luwe/audio-graph luwe/audio-graph-backend",
+        "RuntimeDirectoryMode=0750",
+        "ReadWritePaths=/run/luwe/audio-graph /run/luwe/audio-graph-backend",
+        "ProtectSystem=strict",
+        "NoNewPrivileges=yes",
+        "Restart=on-failure",
+    ] {
+        assert!(
+            unit.contains(expected),
+            "registrar unit is missing {expected}"
+        );
+    }
+    assert!(
+        !unit.contains("Slice=luwe-audio.slice") && !unit.contains("luwe-audio.slice"),
+        "the registrar is carried by the managed graph but must not change the M-R2 failure group members"
+    );
+    let dropin = read_repository_file(
+        "packaging/systemd/luwe-audio-wireplumber.service.d/20-luwe-graph-registrar.conf",
+    );
+    assert!(dropin.contains("Wants=luwe-audio-graph-registrar.service"));
+    let pipewire_dropin = read_repository_file(
+        "packaging/systemd/luwe-audio-pipewire.service.d/20-luwe-graph-producer.conf",
+    );
+    assert!(pipewire_dropin.contains("Wants=luwe-audio-graph-producer.service"));
+    let producer_unit = read_repository_file("packaging/systemd/luwe-audio-graph-producer.service");
+    for expected in [
+        "ExecStart=/usr/bin/luwe-audio-graph-producer",
+        "User=luwe-audiod",
+        "Group=luwe-audiod",
+        "BindsTo=luwe-audio-pipewire.service",
+        "PartOf=luwe-audio-group.target",
+        "EnvironmentFile=/run/luwe/audio-supervisor/current-group.env",
+        "RuntimeDirectory=luwe/audio-graph-producer",
+        "RuntimeDirectoryMode=0710",
+        "ReadWritePaths=/run/luwe/audio-graph-producer",
+        "RestrictAddressFamilies=AF_UNIX",
+    ] {
+        assert!(
+            producer_unit.contains(expected),
+            "producer unit is missing {expected}"
+        );
+    }
+    assert!(
+        !producer_unit.contains("Slice=luwe-audio.slice")
+            && !producer_unit.contains("luwe-audio.slice"),
+        "the producer must not change the M-R2 failure group members"
+    );
+    let sysusers = read_repository_file("packaging/sysusers.d/luwe-audio-graph-registrar.conf");
+    assert!(sysusers
+        .lines()
+        .any(|line| line.starts_with("u luwe-graph-registrar ")));
+}
+
+#[test]
+fn graph_bindings_reference_operations_and_fixtures_cover_the_protected_contract() {
+    let reference = normalized_whitespace(&read_repository_file("docs/ref/audio-grant-catalog.md"));
+    for expected in [
+        "graph_bindings_path",
+        "registrar_generation",
+        "binding_generation",
+        "card_serial",
+        "device_instance",
+        "group_generation",
+        "C-R4-P-M-B",
+        "no default",
+        "duplicate",
+        "O_NOFOLLOW",
+        "0640",
+        "0750",
+        "whole candidate",
+        "higher `graph_revision`",
+        "device_grants_path",
+        "read-only",
+        "unchanged",
+    ] {
+        assert!(
+            reference.contains(expected),
+            "catalog reference does not mention {expected}"
+        );
+    }
+    let registrar_doc =
+        normalized_whitespace(&read_repository_file("docs/ops/audio-graph-registrar.md"));
+    for expected in [
+        "/etc/luwe/audio-graph-registrar.json",
+        "/etc/luwe/audio-graph-producer.json",
+        "/run/luwe/audio-graph/bindings.json",
+        "/run/luwe/audio-graph-backend/backend.sock",
+        "/run/luwe/audio-device/authorization.json",
+        "/etc/luwe/audio-device-grants.json",
+        "luwe-audio-graph-registrar.service",
+        "luwe-audio-graph-producer.service",
+        "luwe-audio-graph-producer",
+        "luwe-graph-registrar",
+        "luwe-audiod",
+        "graph_bindings_path",
+        "device_grants_path",
+        "pw-dump",
+        "before-change",
+        "binding_generation",
+        "profile_revision",
+        "0640",
+        "0750",
+        "O_NOFOLLOW",
+        "Initial install",
+        "Upgrade",
+        "fail-closed",
+    ] {
+        assert!(
+            registrar_doc.contains(expected),
+            "graph registrar operations doc does not mention {expected}"
+        );
+    }
+    let fixtures = normalized_whitespace(&read_repository_file(
+        "fixtures/audio-graph-bindings/README.md",
+    ));
+    for expected in [
+        "TC-R5-P",
+        "受管映射来源与归属",
+        "graph_bindings_path",
+        "binding_generation",
+        "luwe-audio-graph-producer",
+        "before-change",
+        "D · 真接线",
+        "observe-graph-bindings.sh",
+        "Missing true-wiring inputs",
+    ] {
+        assert!(
+            fixtures.contains(expected),
+            "graph bindings fixtures README does not mention {expected}"
+        );
+    }
+    let observe = read_repository_file("fixtures/audio-graph-bindings/observe-graph-bindings.sh");
+    for expected in [
+        "graph_bindings_path",
+        "device_grants_path",
+        "backend_authorization_path",
+        "backend_socket",
+        "change_gate",
+        "binding_generation",
+        "registrar_generation",
+        "0750",
+        "0640",
+    ] {
+        assert!(
+            observe.contains(expected),
+            "observe-graph-bindings.sh does not read back {expected}"
+        );
+    }
 }
 
 #[test]
@@ -537,6 +827,11 @@ fn development_map_links_design_clauses_to_current_symbols_and_tests() {
         "grant_authority_instance_change_stops_authority_and_invalidates_publisher_catalog",
         "rejected_packets_release_delivered_descriptors",
         "consumer_group_can_connect_but_unrelated_identity_and_directory_writes_are_denied",
+        "graph_bindings_group_reads_but_cannot_write_or_replace_the_protected_record",
+        "GraphBindingRecord",
+        "GraphRegistrar",
+        "resolve_candidate_bindings",
+        "graph_bindings_contract::counterexamples_reject_the_whole_candidate_and_keep_the_catalog_unproven",
         "ci_workflow_runs_the_repository_checks_and_each_fixture_syntax_check",
     ] {
         assert!(map.contains(expected), "implementation map lacks {expected}");

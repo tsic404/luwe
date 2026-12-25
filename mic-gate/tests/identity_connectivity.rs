@@ -8,6 +8,11 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+use luwe_audio_mic_gate::graph_bindings::{
+    write_protected_graph_bindings_in_user_namespace, GraphBindingRecord,
+    GRAPH_BINDING_RECORD_VERSION,
+};
+use luwe_audio_mic_gate::ids::OpaqueId;
 use luwe_audio_mic_gate::socket::{
     accept_peer, bind_seqpacket_listener, connect_seqpacket, poll_fds, recv_packet, send_packet,
     RecvOutcome, SOCKET_DIRECTORY_MODE, SOCKET_FILE_MODE,
@@ -85,19 +90,13 @@ fn user_namespace_available(euid: u32, egid: u32, subuid: u32, subgid: u32) -> b
         .unwrap_or(false)
 }
 
-fn reexec_as_root() -> bool {
+fn reexec_as_root(test_name: &str) -> bool {
     let exe = env::current_exe()
         .expect("current test binary")
         .to_string_lossy()
         .into_owned();
     Command::new("sudo")
-        .args([
-            "-n",
-            exe.as_str(),
-            "consumer_group_can_connect_but_unrelated_identity_and_directory_writes_are_denied",
-            "--exact",
-            "--nocapture",
-        ])
+        .args(["-n", exe.as_str(), test_name, "--exact", "--nocapture"])
         .stdin(Stdio::null())
         .status()
         .map(|status| status.success())
@@ -156,8 +155,7 @@ fn wait_for_probe(child: Child, label: &str) {
     );
 }
 
-#[test]
-fn consumer_group_can_connect_but_unrelated_identity_and_directory_writes_are_denied() {
+fn run_in_identity_namespace(test_name: &str, server_mode: &str) {
     if env::var_os(PROBE_MODE).is_some() {
         return;
     }
@@ -165,7 +163,7 @@ fn consumer_group_can_connect_but_unrelated_identity_and_directory_writes_are_de
     let egid = unsafe { libc::getegid() };
     if euid == 0 {
         wait_for_probe(
-            spawn_probe("server", None, None, 0, egid, vec![egid]),
+            spawn_probe(server_mode, None, None, 0, egid, vec![egid]),
             "root server",
         );
         return;
@@ -173,21 +171,21 @@ fn consumer_group_can_connect_but_unrelated_identity_and_directory_writes_are_de
     let owner = user_name();
     let Some(subuid) = subid_range("/etc/subuid", &owner) else {
         assert!(
-            reexec_as_root(),
+            reexec_as_root(test_name),
             "identity connectivity probe needs subuid/subgid or passwordless sudo"
         );
         return;
     };
     let Some(subgid) = subid_range("/etc/subgid", &owner) else {
         assert!(
-            reexec_as_root(),
+            reexec_as_root(test_name),
             "identity connectivity probe needs subuid/subgid or passwordless sudo"
         );
         return;
     };
     if !user_namespace_available(euid, egid, subuid, subgid) {
         assert!(
-            reexec_as_root(),
+            reexec_as_root(test_name),
             "identity connectivity probe needs user namespaces or passwordless sudo"
         );
         return;
@@ -195,7 +193,7 @@ fn consumer_group_can_connect_but_unrelated_identity_and_directory_writes_are_de
     let exe = env::current_exe().expect("current test binary");
     let mut command = user_namespace_command(euid, egid, subuid, subgid);
     command.arg(exe).args(helper_args());
-    command.env(PROBE_MODE, "server");
+    command.env(PROBE_MODE, server_mode);
     command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -213,14 +211,192 @@ fn consumer_group_can_connect_but_unrelated_identity_and_directory_writes_are_de
 }
 
 #[test]
+fn consumer_group_can_connect_but_unrelated_identity_and_directory_writes_are_denied() {
+    run_in_identity_namespace(
+        "consumer_group_can_connect_but_unrelated_identity_and_directory_writes_are_denied",
+        "server",
+    );
+}
+
+#[test]
+fn graph_bindings_group_reads_but_cannot_write_or_replace_the_protected_record() {
+    run_in_identity_namespace(
+        "graph_bindings_group_reads_but_cannot_write_or_replace_the_protected_record",
+        "graph-bindings-server",
+    );
+}
+
+#[test]
 #[ignore = "invoked as a subprocess by the consumer group connectivity probe"]
 fn identity_probe_helper() {
     match env::var(PROBE_MODE).as_deref() {
         Ok("server") => run_probe_server(),
+        Ok("graph-bindings-server") => run_graph_bindings_probe_server(),
         Ok("connect") => run_probe_connect(true),
         Ok("deny_connect") => run_probe_connect(false),
         Ok("deny_write") => run_probe_write(),
+        Ok("graph-read") => run_graph_bindings_read(true),
+        Ok("graph-deny-read") => run_graph_bindings_read(false),
+        Ok("graph-deny-write-file") => run_graph_bindings_deny_write_file(),
+        Ok("graph-deny-dir-write") => run_graph_bindings_deny_dir_write(),
         other => panic!("unexpected identity probe mode: {other:?}"),
+    }
+}
+
+fn run_graph_bindings_probe_server() {
+    let base = if Path::new("/tmp").is_dir() {
+        PathBuf::from("/tmp")
+    } else {
+        env::temp_dir()
+    };
+    let dir = base.join(format!(
+        "luwe-graph-bindings-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("time")
+            .as_nanos()
+    ));
+    let bin_dir = dir.with_extension("bin");
+    fs::create_dir_all(&bin_dir).expect("create probe binary directory");
+    fs::set_permissions(&bin_dir, fs::Permissions::from_mode(0o755))
+        .expect("probe binary directory mode");
+    let probe_exe = bin_dir.join("identity-probe");
+    fs::copy(env::current_exe().expect("current test binary"), &probe_exe)
+        .expect("copy probe binary to traversable location");
+    fs::set_permissions(&probe_exe, fs::Permissions::from_mode(0o755)).expect("probe binary mode");
+    env::set_var(PROBE_EXE, &probe_exe);
+
+    fs::create_dir_all(&dir).expect("create probe directory");
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o750)).expect("directory mode");
+    // Inside the namespace uid 0 is the registrar (namespace root), and group 1
+    // is the shared audio reader group; the directory must let the group read
+    // and traverse but never write or replace entries.
+    assert_eq!(
+        unsafe { libc::chown(c_path(&dir).as_ptr(), 0, 1) },
+        0,
+        "chown dir"
+    );
+
+    let path = dir.join("bindings.json");
+    let record = GraphBindingRecord {
+        v: GRAPH_BINDING_RECORD_VERSION,
+        group_generation: OpaqueId::random().expect("id"),
+        registrar_generation: OpaqueId::random().expect("id"),
+        cards: Vec::new(),
+        inputs: Vec::new(),
+    };
+    write_protected_graph_bindings_in_user_namespace(&path, 0, &record).expect("registrar write");
+    assert_eq!(
+        unsafe { libc::chown(c_path(&path).as_ptr(), 0, 1) },
+        0,
+        "chown file"
+    );
+    let metadata = fs::symlink_metadata(&path).expect("metadata");
+    assert_eq!(metadata.mode() & 0o777, 0o640);
+    assert_eq!(metadata.gid(), 1);
+    assert_eq!(metadata.uid(), 0);
+
+    wait_for_probe(
+        spawn_probe("graph-read", Some(&path), None, 1, 1, vec![1]),
+        "audio reader group read",
+    );
+    wait_for_probe(
+        spawn_probe(
+            "graph-deny-write-file",
+            Some(&path),
+            Some(&dir),
+            1,
+            1,
+            vec![1],
+        ),
+        "audio reader group file write",
+    );
+    wait_for_probe(
+        spawn_probe(
+            "graph-deny-dir-write",
+            Some(&path),
+            Some(&dir),
+            1,
+            1,
+            vec![1],
+        ),
+        "audio reader group directory write",
+    );
+    wait_for_probe(
+        spawn_probe("graph-deny-read", Some(&path), None, 2, 2, vec![2]),
+        "unrelated identity read",
+    );
+    // The registrar (namespace root) may replace the record atomically.
+    let replacement = GraphBindingRecord {
+        registrar_generation: OpaqueId::random().expect("id"),
+        ..record
+    };
+    write_protected_graph_bindings_in_user_namespace(&path, 0, &replacement)
+        .expect("registrar replace");
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&bin_dir);
+}
+
+fn c_path(path: &Path) -> std::ffi::CString {
+    use std::os::unix::ffi::OsStrExt;
+    std::ffi::CString::new(path.as_os_str().as_bytes()).expect("path")
+}
+
+fn run_graph_bindings_read(expect_success: bool) {
+    let target = PathBuf::from(env::var(PROBE_TARGET).expect("probe target"));
+    match fs::read(&target) {
+        Ok(bytes) => {
+            assert!(
+                expect_success,
+                "an unrelated identity read the protected binding record"
+            );
+            let value: serde_json::Value = serde_json::from_slice(&bytes).expect("record json");
+            assert_eq!(value["v"], 1);
+        }
+        Err(error) => {
+            assert!(
+                !expect_success,
+                "reader group could not read the protected binding record: {error}"
+            );
+            assert!(
+                matches!(error.raw_os_error(), Some(libc::EACCES) | Some(libc::EPERM)),
+                "unexpected read failure: {error}"
+            );
+        }
+    }
+}
+
+fn run_graph_bindings_deny_write_file() {
+    let target = PathBuf::from(env::var(PROBE_TARGET).expect("probe target"));
+    match fs::OpenOptions::new().write(true).open(&target) {
+        Ok(_) => panic!("reader group wrote the protected binding record"),
+        Err(error) => assert!(
+            matches!(error.raw_os_error(), Some(libc::EACCES) | Some(libc::EPERM)),
+            "unexpected file write failure: {error}"
+        ),
+    }
+}
+
+fn run_graph_bindings_deny_dir_write() {
+    let dir = PathBuf::from(env::var(PROBE_DIR).expect("probe directory"));
+    match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(dir.join("replacement"))
+    {
+        Ok(_) => panic!("reader group replaced an entry in the registrar directory"),
+        Err(error) => assert!(
+            matches!(error.raw_os_error(), Some(libc::EACCES) | Some(libc::EPERM)),
+            "unexpected directory write failure: {error}"
+        ),
+    }
+    match fs::rename(dir.join("bindings.json"), dir.join("replaced.json")) {
+        Ok(()) => panic!("reader group renamed the protected binding record"),
+        Err(error) => assert!(
+            matches!(error.raw_os_error(), Some(libc::EACCES) | Some(libc::EPERM)),
+            "unexpected rename failure: {error}"
+        ),
     }
 }
 
