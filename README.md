@@ -12,11 +12,9 @@ integration tests for the complete desktop.
 
 ## Status
 
-**Design stage; there is no supported release yet.** This repository carries
-the release-side physical microphone gate publisher and its packaging, but
-there is no release manifest, supported installer, or shipped desktop release.
-The desktop behavior described in the design is a target, not a released
-feature.
+**Design stage; there is nothing to install yet.** No component has shipped
+code, and this repository has no release manifest, packages, or installer. The
+desktop behavior described in the design is a target, not a released feature.
 
 The authoritative design is maintained in the project design repository
 (`tsic/lume-design`, private; ask a maintainer for access). Start each component
@@ -66,18 +64,3 @@ shared library.
 Each repository tracks its own issues; there is no contribution guide, release
 process, or support and security policy published yet. No license has been
 declared for these repositories.
-
-## Release-side audio components
-
-- `mic-gate/`: the managed audio device grant authority
-  (`luwe-audio-grant-authority`), the physical microphone gate publisher and its
-  read-only subscription observer, with contract tests over real
-  `SOCK_SEQPACKET` exchange and gate endpoints.
-- `docs/ops/audio-grant-authority.md`: protected grant authority records,
-  catalog copy ownership, install/upgrade, withdrawals and diagnostics.
-- `docs/ops/audio-mic-gate.md`: publisher protected configuration, install and
-  upgrade procedure, fail-closed behavior and evidence readback.
-- `docs/ref/audio-grant-catalog.md`: the v2 grant catalog, candidate/snapshot
-  exchange schemas and identity rules consumed by `luwe-audiod`.
-- `docs/ref/audio-mic-gate.md`: the unchanged v1 gate `watch`/`state` delivery
-  contract; its v1 grant record is historical and not accepted as proof.

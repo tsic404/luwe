@@ -1,3 +1,0 @@
-[workspace]
-members = ["mic-gate"]
-resolver = "2"
